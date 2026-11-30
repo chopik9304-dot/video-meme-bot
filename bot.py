@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
+import imageio_ffmpeg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -67,6 +69,18 @@ STYLE_PROMPTS = {
 }
 
 
+def get_ffmpeg_bin() -> str:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+FFMPEG_BIN = get_ffmpeg_bin()
+
+
+# --- Робота з базою мемів ---
+
 def load_index() -> dict[str, list[str]]:
     if not INDEX_FILE.exists():
         return {}
@@ -86,6 +100,8 @@ def get_meme_by_tag(tag: str) -> Path | None:
     return random.choice(existing)
 
 
+# --- FFmpeg (без потреби в системному ffprobe) ---
+
 async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -97,29 +113,35 @@ async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
 
 
 async def probe_video(path: Path) -> dict:
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "stream=codec_type,width,height:format=duration",
-        "-of", "json",
-        str(path),
-    ]
-    code, out, err = await run_cmd(cmd)
-    if code != 0:
-        raise RuntimeError(f"Помилка ffprobe: {err}")
+    cmd = [FFMPEG_BIN, "-hide_banner", "-i", str(path)]
+    _, _, err = await run_cmd(cmd)
 
-    info = json.loads(out)
-    width, height, has_audio = 1080, 1920, False
-    for stream in info.get("streams", []):
-        if stream.get("codec_type") == "video":
-            width = int(stream.get("width", 1080))
-            height = int(stream.get("height", 1920))
-        elif stream.get("codec_type") == "audio":
-            has_audio = True
+    dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    duration = 0.0
+    if dur_match:
+        h, m, s = int(dur_match.group(1)), int(dur_match.group(2)), float(dur_match.group(3))
+        duration = h * 3600 + m * 60 + s
+
+    width, height = 1080, 1920
+    video_line = re.search(r"Stream #.*Video:.*", err)
+    if video_line:
+        res_match = re.search(r",\s*(\d{2,5})x(\d{2,5})", video_line.group(0))
+        if res_match:
+            width = int(res_match.group(1))
+            height = int(res_match.group(2))
+
+    rot_match = re.search(r"rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees", err)
+    if not rot_match:
+        rot_match = re.search(r"rotate\s*:\s*(-?\d+)", err)
+    if rot_match:
+        angle = abs(int(round(float(rot_match.group(1))))) % 360
+        if angle in (90, 270):
+            width, height = height, width
+
+    has_audio = bool(re.search(r"Stream #.*Audio:", err))
 
     width -= width % 2
     height -= height % 2
-    duration = float(info.get("format", {}).get("duration", 0.0))
     return {"width": width, "height": height, "duration": duration, "has_audio": has_audio}
 
 
@@ -136,7 +158,7 @@ async def normalize_clip(
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30"
     )
-    cmd = ["ffmpeg", "-y"]
+    cmd = [FFMPEG_BIN, "-y"]
     if start is not None:
         cmd += ["-ss", f"{start:.3f}"]
     cmd += ["-i", str(src)]
@@ -217,7 +239,7 @@ async def render_montage(main_video: Path, cuts: list[tuple[float, Path]], outpu
         )
 
         concat_cmd = [
-            "ffmpeg", "-y",
+            FFMPEG_BIN, "-y",
             "-f", "concat",
             "-safe", "0",
             "-i", str(list_file),
@@ -229,6 +251,8 @@ async def render_montage(main_video: Path, cuts: list[tuple[float, Path]], outpu
         if code != 0:
             raise RuntimeError(f"Помилка склеювання відео: {err[-400:]}")
 
+
+# --- Парсер ручних таймкодів і ШІ-режисер ---
 
 def parse_manual_cuts(text: str) -> tuple[list[tuple[float, Path]], list[str]]:
     cuts: list[tuple[float, Path]] = []
@@ -304,15 +328,17 @@ async def ai_pick_cuts(video_path: Path, style_key: str) -> tuple[list[tuple[flo
     for item in plan:
         ts = float(item.get("time", 0))
         tag = str(item.get("tag", "")).lower().strip()
-        reason = str(item.get("reason", ""))
+        reason = html.escape(str(item.get("reason", "")))
         meme = get_meme_by_tag(tag)
         if meme:
             cuts.append((ts, meme))
             mm, ss = divmod(int(ts), 60)
-            report_lines.append(f"• `{mm}:{ss:02d}` — **{tag}** ({reason})")
+            report_lines.append(f"• <code>{mm}:{ss:02d}</code> — <b>{html.escape(tag)}</b> ({reason})")
 
     return cuts, report_lines
 
+
+# --- Клавіатура ---
 
 def mode_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -325,21 +351,24 @@ def mode_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+# --- Команди та обробники ---
+
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
     await message.answer(
         "Привіт! Я бот для автоматичного монтажу відео зі вставками мемів.\n\n"
-        "**1. Додай меми в базу:**\n"
-        "Надішли коротке смішне відео з підписом `/add шок` (можна кілька тегів через кому: `/add шок, фейл`).\n\n"
-        "**2. Змонтуй відео:**\n"
+        "<b>1. Додай меми в базу:</b>\n"
+        "Надішли коротке смішне відео з підписом <code>/add шок</code> "
+        "(можна кілька тегів через кому: <code>/add шок, фейл</code>).\n\n"
+        "<b>2. Змонтуй відео:</b>\n"
         "Надішли своє відео:\n"
         "• Без підпису — обери ручний режим або один із 3 ШІ-режимів кнопками.\n"
         "• Або одразу напиши таймкоди в підписі, наприклад:\n"
-        "`0:04 шок`\n`0:12 фейл`\n\n"
-        "**Команди:**\n"
-        "`/memes` — показати базу мемів\n"
-        "`/del тег` — видалити тег із бази",
-        parse_mode="Markdown",
+        "<code>0:04 шок</code>\n<code>0:12 фейл</code>\n\n"
+        "<b>Команди:</b>\n"
+        "<code>/memes</code> — показати базу мемів\n"
+        "<code>/del тег</code> — видалити тег із бази",
+        parse_mode="HTML",
     )
 
 
@@ -347,33 +376,36 @@ async def cmd_start(message: Message) -> None:
 async def cmd_memes(message: Message) -> None:
     index = load_index()
     if not index:
-        await message.answer("База мемів поки порожня. Надішли смішне відео з підписом `/add шок`.", parse_mode="Markdown")
+        await message.answer(
+            "База мемів поки порожня. Надішли смішне відео з підписом <code>/add шок</code>.",
+            parse_mode="HTML",
+        )
         return
-    lines = ["**Збережені теги мемів:**"]
+    lines = ["<b>Збережені теги мемів:</b>"]
     for tag, files in sorted(index.items()):
         count = sum(1 for f in files if (MEMES_DIR / f).exists())
         if count:
-            lines.append(f"• `{tag}` — {count} шт.")
-    await message.answer("\n".join(lines), parse_mode="Markdown")
+            lines.append(f"• <code>{html.escape(tag)}</code> — {count} шт.")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @router.message(Command("del"))
 async def cmd_del(message: Message) -> None:
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
-        await message.answer("Вкажи тег, наприклад: `/del шок`", parse_mode="Markdown")
+        await message.answer("Вкажи тег, наприклад: <code>/del шок</code>", parse_mode="HTML")
         return
     tag = parts[1].strip().lower()
     index = load_index()
     if tag not in index:
-        await message.answer(f"Тегу `{tag}` немає в базі.", parse_mode="Markdown")
+        await message.answer(f"Тегу <code>{html.escape(tag)}</code> немає в базі.", parse_mode="HTML")
         return
     for fname in index.pop(tag):
         p = MEMES_DIR / fname
         if p.exists():
             p.unlink()
     save_index(index)
-    await message.answer(f"Тег `{tag}` видалено.", parse_mode="Markdown")
+    await message.answer(f"Тег <code>{html.escape(tag)}</code> видалено.", parse_mode="HTML")
 
 
 async def download_tg_video(bot: Bot, message: Message, dest: Path) -> None:
@@ -397,7 +429,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
         tags_raw = caption[4:].strip()
         tags = [t.strip().lower() for t in tags_raw.split(",") if t.strip()]
         if not tags:
-            await message.answer("Вкажи хоча б один тег після команди, наприклад: `/add шок`", parse_mode="Markdown")
+            await message.answer("Вкажи хоча б один тег після команди, наприклад: <code>/add шок</code>", parse_mode="HTML")
             return
         fname = f"{uuid.uuid4().hex}.mp4"
         dest = MEMES_DIR / fname
@@ -411,7 +443,8 @@ async def handle_video(message: Message, bot: Bot) -> None:
         for t in tags:
             index.setdefault(t, []).append(fname)
         save_index(index)
-        await message.answer(f"Мем збережено під тегами: {', '.join(f'`{t}`' for t in tags)}", parse_mode="Markdown")
+        tags_fmt = ", ".join(f"<code>{html.escape(t)}</code>" for t in tags)
+        await message.answer(f"Мем збережено під тегами: {tags_fmt}", parse_mode="HTML")
         return
 
     user_id = message.from_user.id
@@ -453,8 +486,8 @@ async def handle_mode(callback: CallbackQuery) -> None:
         state["waiting_manual"] = True
         await callback.message.edit_text(
             "Напиши таймкоди та теги мемів (кожен з нового рядка), наприклад:\n"
-            "`0:04 шок`\n`0:12 фейл`\n\nПодивитися свої теги: `/memes`",
-            parse_mode="Markdown",
+            "<code>0:04 шок</code>\n<code>0:12 фейл</code>\n\nПодивитися свої теги: <code>/memes</code>",
+            parse_mode="HTML",
         )
         return
 
@@ -465,8 +498,8 @@ async def handle_mode(callback: CallbackQuery) -> None:
         await status.edit_text(f"Не вдалося проаналізувати відео: {e}")
         return
 
-    plan_text = "**План вставок від ШІ:**\n" + "\n".join(report) + "\n\nМонтую відео..."
-    await status.edit_text(plan_text, parse_mode="Markdown")
+    plan_text = "<b>План вставок від ШІ:</b>\n" + "\n".join(report) + "\n\nМонтую відео..."
+    await status.edit_text(plan_text, parse_mode="HTML")
     await execute_render(status, callback.message, state["video_path"], cuts, [])
 
 
@@ -481,8 +514,11 @@ async def handle_manual_text(message: Message) -> None:
     cuts, missing = parse_manual_cuts(message.text or "")
     if not cuts:
         state["waiting_manual"] = True
-        extra = f"\nНе знайдено теги: {', '.join(missing)}" if missing else ""
-        await message.answer(f"Не розпізнав жодного таймкоду.{extra}\nПриклад: `0:05 шок`", parse_mode="Markdown")
+        extra = f"\nНе знайдено теги: {', '.join(html.escape(m) for m in missing)}" if missing else ""
+        await message.answer(
+            f"Не розпізнав жодного таймкоду.{extra}\nПриклад: <code>0:05 шок</code>",
+            parse_mode="HTML",
+        )
         return
 
     status = await message.answer("Монтую відео за твоїми таймкодами...")
@@ -510,8 +546,7 @@ async def execute_render(
 
 
 async def main() -> None:
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise RuntimeError("FFmpeg не знайдено в системі! Встанови ffmpeg перед запуском.")
+    logging.info("Використовується FFmpeg: %s", FFMPEG_BIN)
 
     session = None
     if LOCAL_API_URL:
