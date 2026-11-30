@@ -651,8 +651,8 @@ async def main() -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logging.error("Помилка під час роботи бота (повторна спроба через 10 сек): %s", e)
-                await asyncio.sleep(10)
+                logging.warning("Помилка опитування Telegram (очікування 15 сек): %s", type(e).__name__)
+                await asyncio.sleep(15)
     finally:
         await bot.session.close()
         if LOCAL_API_PROC and LOCAL_API_PROC.poll() is None:
