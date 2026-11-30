@@ -6,12 +6,13 @@ import os
 import random
 import re
 import shutil
+import socket
+import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-import imageio_ffmpeg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -30,12 +31,15 @@ from google.genai import types
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+DEFAULT_BOT_TOKEN = "9162733972:AAGmnd0nl68YcY0zhKZ0uMgoYAQuNA6jtIg"
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
+TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 
-if not BOT_TOKEN or not GEMINI_API_KEY:
-    raise RuntimeError("Потрібно задати BOT_TOKEN та GEMINI_API_KEY у змінних середовища або .env")
+if not GEMINI_API_KEY:
+    raise RuntimeError("Потрібно задати GEMINI_API_KEY у змінних середовища або .env")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -45,11 +49,13 @@ WORK_DIR = BASE_DIR / "work"
 MEMES_DIR.mkdir(exist_ok=True)
 WORK_DIR.mkdir(exist_ok=True)
 INDEX_FILE = MEMES_DIR / "index.json"
+LOGOUT_MARKER = MEMES_DIR / ".cloud_logged_out"
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 router = Router()
 
 USER_STATE: dict[int, dict] = {}
+LOCAL_API_PROC: subprocess.Popen | None = None
 
 STYLE_PROMPTS = {
     "shorts": (
@@ -73,10 +79,87 @@ def get_ffmpeg_bin() -> str:
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         return system_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as e:
+        raise RuntimeError("FFmpeg не знайдено в системі!") from e
 
 
 FFMPEG_BIN = get_ffmpeg_bin()
+
+
+# --- Запуск локального сервера Telegram Bot API (ліміт до 2 ГБ) ---
+
+def _wait_for_port(host: str, port: int, timeout: float = 20.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return True
+        except OSError:
+            time.sleep(0.5)
+    return False
+
+
+async def ensure_local_bot_api() -> str:
+    global LOCAL_API_PROC
+
+    if LOCAL_API_URL:
+        return LOCAL_API_URL
+
+    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        return ""
+
+    tg_bin = shutil.which("telegram-bot-api")
+    if not tg_bin:
+        logging.warning("Бінарник telegram-bot-api не знайдено, працюємо через стандартний API (до 20 МБ).")
+        return ""
+
+    # Перед першим переходом на Local Bot API потрібно один раз вийти з хмарного API Telegram
+    if not LOGOUT_MARKER.exists():
+        logging.info("Виконую вихід бота з хмарного API Telegram перед переходом на Local Bot API...")
+        cloud_bot = Bot(token=BOT_TOKEN)
+        try:
+            await cloud_bot.log_out()
+            logging.info("Успішний вихід із хмарного API Telegram.")
+        except Exception as e:
+            logging.info("Вихід із хмарного API пропущено або вже виконано раніше: %s", e)
+        finally:
+            await cloud_bot.session.close()
+        LOGOUT_MARKER.write_text("ok", encoding="utf-8")
+
+    work_dir = Path("/var/lib/telegram-bot-api")
+    temp_dir = Path("/tmp/telegram-bot-api")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        tg_bin,
+        "--local",
+        "--http-port=8081",
+        "--http-ip-address=127.0.0.1",
+        f"--dir={work_dir}",
+        f"--temp-dir={temp_dir}",
+        f"--api-id={TELEGRAM_API_ID}",
+        f"--api-hash={TELEGRAM_API_HASH}",
+    ]
+
+    if shutil.which("id"):
+        res = subprocess.run(["id", "-u", "telegram-bot-api"], capture_output=True, text=True)
+        if res.returncode == 0:
+            subprocess.run(["chown", "-R", "telegram-bot-api:telegram-bot-api", str(work_dir), str(temp_dir)], check=False)
+            cmd += ["--username=telegram-bot-api", "--groupname=telegram-bot-api"]
+
+    logging.info("Запускаю вбудований Telegram Local Bot API Server (ліміт 2 ГБ)...")
+    LOCAL_API_PROC = subprocess.Popen(cmd)
+
+    ready = await asyncio.to_thread(_wait_for_port, "127.0.0.1", 8081, 20.0)
+    if not ready:
+        raise RuntimeError("Не вдалося запустити локальний сервер Telegram Bot API на порту 8081.")
+
+    logging.info("Telegram Local Bot API готовий до роботи на http://127.0.0.1:8081")
+    return "http://127.0.0.1:8081"
 
 
 # --- Робота з базою мемів ---
@@ -100,7 +183,7 @@ def get_meme_by_tag(tag: str) -> Path | None:
     return random.choice(existing)
 
 
-# --- FFmpeg (без потреби в системному ffprobe) ---
+# --- FFmpeg ---
 
 async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
@@ -355,8 +438,9 @@ def mode_keyboard() -> InlineKeyboardMarkup:
 
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
+    limit_note = "до <b>2 ГБ</b> (Local Bot API активний)" if (TELEGRAM_API_ID or LOCAL_API_URL) else "до 20 МБ"
     await message.answer(
-        "Привіт! Я бот для автоматичного монтажу відео зі вставками мемів.\n\n"
+        f"Привіт! Я бот для автоматичного монтажу відео зі вставками мемів (ліміт файлів: {limit_note}).\n\n"
         "<b>1. Додай меми в базу:</b>\n"
         "Надішли коротке смішне відео з підписом <code>/add шок</code> "
         "(можна кілька тегів через кому: <code>/add шок, фейл</code>).\n\n"
@@ -415,8 +499,8 @@ async def download_tg_video(bot: Bot, message: Message, dest: Path) -> None:
     except TelegramBadRequest as e:
         if "file is too big" in str(e).lower():
             raise RuntimeError(
-                "Відео більше 20 МБ. Поки працює стандартний Telegram API, "
-                "стисни файл до 20 МБ — коли додамо Local Bot API, ліміт зросте до 2 ГБ."
+                "Відео більше 20 МБ. Додай TELEGRAM_API_ID та TELEGRAM_API_HASH у Variables на Railway, "
+                "щоб увімкнути Local Bot API на 2 ГБ."
             ) from e
         raise
 
@@ -547,17 +631,22 @@ async def execute_render(
 
 async def main() -> None:
     logging.info("Використовується FFmpeg: %s", FFMPEG_BIN)
+    api_url = await ensure_local_bot_api()
 
     session = None
-    if LOCAL_API_URL:
-        logging.info("Підключення через Local Bot API: %s", LOCAL_API_URL)
-        session = AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True))
+    if api_url:
+        logging.info("Підключення через Local Bot API: %s", api_url)
+        session = AiohttpSession(api=TelegramAPIServer.from_base(api_url, is_local=True))
 
     bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
     logging.info("Бот запущено!")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if LOCAL_API_PROC and LOCAL_API_PROC.poll() is None:
+            LOCAL_API_PROC.terminate()
 
 
 if __name__ == "__main__":
