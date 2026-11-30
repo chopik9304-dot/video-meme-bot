@@ -31,7 +31,7 @@ from google.genai import types
 
 load_dotenv()
 
-DEFAULT_BOT_TOKEN = "9162733972:AAGmnd0nl68YcY0zhKZ0uMgoYAQuNA6jtIg"
+DEFAULT_BOT_TOKEN = "8864980440:AAHmj0zvMZGLAHS6xj3LvED2HNhtYdWZaTg"
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
@@ -438,7 +438,8 @@ def mode_keyboard() -> InlineKeyboardMarkup:
 
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
-    limit_note = "до <b>2 ГБ</b> (Local Bot API активний)" if (TELEGRAM_API_ID or LOCAL_API_URL) else "до 20 МБ"
+    has_local = bool((TELEGRAM_API_ID and TELEGRAM_API_HASH) or LOCAL_API_URL) and bool(shutil.which("telegram-bot-api"))
+    limit_note = "до <b>2 ГБ</b> (Local Bot API активний)" if has_local else "до 20 МБ"
     await message.answer(
         f"Привіт! Я бот для автоматичного монтажу відео зі вставками мемів (ліміт файлів: {limit_note}).\n\n"
         "<b>1. Додай меми в базу:</b>\n"
