@@ -31,7 +31,7 @@ from google.genai import types
 
 load_dotenv()
 
-DEFAULT_BOT_TOKEN = "8864980440:AAHmj0zvMZGLAHS6xj3LvED2HNhtYdWZaTg"
+DEFAULT_BOT_TOKEN = "9107984903:AAGw0aGt5J5GH8MjT3oPZhEaT0F6Ksgs9K4"
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
@@ -644,8 +644,17 @@ async def main() -> None:
     dp.include_router(router)
     logging.info("Бот запущено!")
     try:
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await dp.start_polling(bot)
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.error("Помилка під час роботи бота (повторна спроба через 10 сек): %s", e)
+                await asyncio.sleep(10)
     finally:
+        await bot.session.close()
         if LOCAL_API_PROC and LOCAL_API_PROC.poll() is None:
             LOCAL_API_PROC.terminate()
 
