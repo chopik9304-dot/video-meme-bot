@@ -46,7 +46,12 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_STANDARD_DOWNLOAD_MB = 20
 MAX_STANDARD_UPLOAD_MB = 50
-MAX_MEME_CLIP_SECONDS = 5.0
+
+# Темп TikTok/Reels перебивок: короткі динамічні вставки по 1.5–3.0 сек
+DEFAULT_MEME_CLIP_SECONDS = 2.5
+MIN_MEME_CLIP_SECONDS = 1.5
+MAX_MEME_CLIP_SECONDS = 3.2
+MAX_AUTO_INSERTS = 10
 
 GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
 
@@ -188,7 +193,7 @@ def parse_gemini_meme_plan(
     raw_text: str, max_duration: float
 ) -> List[Dict[str, Any]]:
     """
-    Витягує список вставок [{timestamp: float, query: str, reason: str}] з відповіді Gemini.
+    Витягує список вставок [{timestamp, query, duration, reason}] з відповіді Gemini.
     """
     cleaned = raw_text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -228,20 +233,33 @@ def parse_gemini_meme_plan(
         except (TypeError, ValueError):
             continue
 
+        try:
+            clip_dur = float(item.get("duration", DEFAULT_MEME_CLIP_SECONDS))
+        except (TypeError, ValueError):
+            clip_dur = DEFAULT_MEME_CLIP_SECONDS
+        clip_dur = max(MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(clip_dur, 1)))
+
         if ts < 0.5 or ts >= max_duration - 0.4:
             continue
-        plan.append({"timestamp": round(ts, 2), "query": query, "reason": reason})
+        plan.append(
+            {
+                "timestamp": round(ts, 2),
+                "query": query,
+                "duration": clip_dur,
+                "reason": reason,
+            }
+        )
 
     plan.sort(key=lambda x: x["timestamp"])
     filtered: List[Dict[str, Any]] = []
     for entry in plan:
-        if not filtered or (entry["timestamp"] - filtered[-1]["timestamp"]) >= 2.0:
+        if not filtered or (entry["timestamp"] - filtered[-1]["timestamp"]) >= 2.5:
             filtered.append(entry)
-    return filtered[:4]
+    return filtered[:MAX_AUTO_INSERTS]
 
 
 # ==============================================================================
-# 4. GEMINI API (АНАЛІЗ ВІДЕО + ПІДБІР МЕМІВ)
+# 4. GEMINI API (АНАЛІЗ ВІДЕО В СТИЛІ TIKTOK-ПЕРЕБИВОК)
 # ==============================================================================
 
 
@@ -249,27 +267,35 @@ async def analyze_video_with_gemini(
     api_key: str, video_path: Path, duration: float
 ) -> List[Dict[str, Any]]:
     """
-    Завантажує відео в Gemini Files API, аналізує його та повертає
-    таймкоди й англомовні пошукові запити для YouTube-мемів зі звуком.
+    Завантажує відео в Gemini Files API, аналізує візуальні дії та звук,
+    і повертає щільний план TikTok-перебивок (UA/RU меми, тварини, мультфільми, фільми).
     """
-    target_count = max(1, min(4, int(duration // 8) + 1))
+    target_count = max(2, min(MAX_AUTO_INSERTS, int(duration // 7) + 1))
     prompt = (
-        f"Ти — професійний відеомонтажер мемів для TikTok/Reels/YouTube Shorts. "
+        f"Ти — топовий TikTok/Reels відеомонтажер, який робить смішні нарізки з короткими мем-перебивками. "
         f"Тривалість відео: {duration:.1f} секунд. "
-        f"Подивись і послухай відео та запропонуй {target_count} найкращих моментів "
-        f"(між 1.0с та {max(1.5, duration - 1.0):.1f}с), куди смішно вставити короткий відео-мем зі звуком.\n"
+        f"Уважно ПОДИВИСЬ на дії людей у кадрі та ПОСЛУХАЙ звук, і запропонуй {target_count} динамічних моментів "
+        f"(між 1.0с та {max(1.5, duration - 1.0):.1f}с), куди вставити повноекранну мем-перебивку на 1.5–3.0 секунди.\n\n"
+        "СТИЛЬ МОНТАЖУ (дуже важливо):\n"
+        "Роби візуальні асоціації та смішні реакції під конкретну дію в кадрі:\n"
+        "- Хтось швидко їсть -> 'свинья быстро ест мем', 'дятел быстро стучит мем', 'золотая рыбка ест мем', 'баклан глотает рыбу мем'\n"
+        "- Хтось біжить / тікає -> 'мультик бегут быстро мем', 'беги форест беги мем'\n"
+        "- Хтось втомився -> '101 далматинец я устал я хочу есть мем'\n"
+        "- Хтось дивиться хитро / голодно -> 'голлум моя прелесть мем'\n"
+        "- Хтось свариться / проганяє -> 'быстро отошел мем'\n"
+        "- Фейл / подив / сміх -> 'это фиаско братан мем', 'яка сумна новина мем', 'та за шо мем', 'а ты хорош мем', 'что происходит мем'\n\n"
         "Поверни ТІЛЬКИ валідний JSON у форматі:\n"
-        '{"inserts": [{"timestamp": 4.5, "query": "emotional damage meme", "reason": "коротка причина українською"}]}\n'
-        "Вимоги до query: короткий популярний англійський пошуковий запит для YouTube (2-5 слів), "
-        "наприклад: 'directed by robert b weide meme', 'wait a minute meme', 'cat huh meme', "
-        "'shocked black guy meme', 'bruh sound effect meme', 'to be continued meme'."
+        '{"inserts": [{"timestamp": 2.5, "duration": 2.2, "query": "голлум моя прелесть мем", "reason": "дивиться на їжу"}]}\n'
+        "ВИМОГИ:\n"
+        "1. Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\n"
+        "2. Поле duration — від 1.5 до 3.0 секунд (коротко і динамічно).\n"
+        "3. Уникай повторів однакових мемів в одному відео."
     )
 
     timeout = aiohttp.ClientTimeout(total=180)
     file_name: Optional[str] = None
 
     async with aiohttp.ClientSession(timeout=timeout) as http:
-        # 1. Завантажуємо відео в Gemini Files API
         video_bytes = video_path.read_bytes()
         upload_url = (
             f"https://generativelanguage.googleapis.com/upload/v1beta/files"
@@ -294,7 +320,6 @@ async def analyze_video_with_gemini(
             raise RuntimeError("Gemini не повернув URI завантаженого файлу.")
 
         try:
-            # 2. Чекаємо, поки Gemini обробить відео
             for _ in range(30):
                 if state == "ACTIVE":
                     break
@@ -310,7 +335,6 @@ async def analyze_video_with_gemini(
             if state != "ACTIVE":
                 raise RuntimeError("Таймаут обробки відео на стороні Gemini.")
 
-            # 3. Запитуємо план вставок мемів
             payload = {
                 "contents": [
                     {
@@ -321,7 +345,7 @@ async def analyze_video_with_gemini(
                     }
                 ],
                 "generationConfig": {
-                    "temperature": 0.7,
+                    "temperature": 0.75,
                     "responseMimeType": "application/json",
                 },
             }
@@ -347,7 +371,6 @@ async def analyze_video_with_gemini(
 
             raise RuntimeError(f"Gemini не повернув план вставок ({last_err}).")
         finally:
-            # 4. Видаляємо тимчасовий файл із Gemini
             if file_name:
                 del_url = f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}"
                 try:
@@ -358,11 +381,13 @@ async def analyze_video_with_gemini(
 
 
 # ==============================================================================
-# 5. АВТОПОШУК І ЗАВАНТАЖЕННЯ МЕМІВ З YOUTUBE (yt-dlp)
+# 5. АВТОПОШУК І ЗАВАНТАЖЕННЯ UA/RU МЕМІВ З YOUTUBE (yt-dlp)
 # ==============================================================================
 
 
-def pick_best_youtube_entry(entries: List[Dict[str, Any]], max_sec: int = 15) -> Optional[Dict[str, Any]]:
+def pick_best_youtube_entry(
+    entries: List[Dict[str, Any]], max_sec: int = 15
+) -> Optional[Dict[str, Any]]:
     """Обирає найкраще коротке відео з результатів пошуку YouTube."""
     valid = []
     for entry in entries:
@@ -373,12 +398,20 @@ def pick_best_youtube_entry(entries: List[Dict[str, Any]], max_sec: int = 15) ->
         if not url or not isinstance(dur, (int, float)):
             continue
         if 1 <= dur <= max_sec:
-            valid.append((abs(dur - 4.0), entry))
+            valid.append((abs(dur - 3.5), entry))
 
     if not valid:
         return None
     valid.sort(key=lambda x: x[0])
     return valid[0][1]
+
+
+def build_youtube_search_queries(query: str) -> List[str]:
+    """Формує пошукові запити для YouTube під українські/російські меми для монтажу."""
+    base = query.strip()
+    if "мем" in base.lower():
+        return [f"ytsearch6:{base} для монтажа", f"ytsearch6:{base}"]
+    return [f"ytsearch6:{base} мем для монтажа", f"ytsearch6:{base} мем"]
 
 
 def _download_youtube_meme_sync(
@@ -393,7 +426,7 @@ def _download_youtube_meme_sync(
         "socket_timeout": 15,
     }
 
-    search_queries = [f"ytsearch6:{query} short meme", f"ytsearch6:{query} meme"]
+    search_queries = build_youtube_search_queries(query)
     chosen_url: Optional[str] = None
 
     for sq in search_queries:
@@ -457,7 +490,7 @@ async def download_youtube_meme(
 
 
 # ==============================================================================
-# 6. РОБОТА З FFmpeg (ОБРОБКА ТА СКЛЕЮВАННЯ ВІДЕО)
+# 6. РОБОТА З FFmpeg (ПОВНОЕКРАННІ TIKTOK-ПЕРЕБИВКИ + СКЛЕЮВАННЯ)
 # ==============================================================================
 
 
@@ -541,7 +574,10 @@ async def normalize_segment(
     start: Optional[float] = None,
     duration: Optional[float] = None,
 ) -> None:
-    """Нормалізує відео-фрагмент під єдині параметри для надійного склеювання."""
+    """
+    Нормалізує відео-фрагмент під формат основного відео (вертикальні меми на весь екран,
+    горизонтальні — по центру з чорними полями зверху і знизу, як у TikTok).
+    """
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
@@ -603,8 +639,8 @@ async def suggest_fallback_timestamps(
     ffmpeg_path: str, main_video: Path, duration: float, count: int
 ) -> List[float]:
     """Резервний підбір таймкодів, якщо Gemini недоступний."""
-    target_inserts = max(1, min(count, max(1, int(duration // 6))))
-    target_inserts = min(target_inserts, 4)
+    target_inserts = max(2, min(count, max(2, int(duration // 8))))
+    target_inserts = min(target_inserts, MAX_AUTO_INSERTS)
 
     _, _, err = await run_subprocess(
         ffmpeg_path,
@@ -623,7 +659,7 @@ async def suggest_fallback_timestamps(
     ]
 
     chosen: List[float] = []
-    min_gap = max(2.0, duration / (target_inserts + 1.5))
+    min_gap = max(2.5, duration / (target_inserts + 1.5))
     for t in scene_times:
         if not chosen or (t - chosen[-1]) >= min_gap:
             chosen.append(t)
@@ -641,18 +677,18 @@ async def render_meme_video(
     ffmpeg_path: str,
     ffprobe_path: Optional[str],
     main_video: Path,
-    inserts: List[Tuple[float, Path]],
+    inserts: List[Tuple[float, Path, float]],
     output_path: Path,
 ) -> None:
-    """Вставляє список пар (timestamp, meme_path) у основне відео та склеює результат."""
+    """Вставляє список (timestamp, meme_path, max_clip_sec) у основне відео."""
     duration, orig_w, orig_h, main_has_audio = await probe_video_info(
         ffmpeg_path, ffprobe_path, main_video
     )
     target_w, target_h = clamp_dimensions(orig_w, orig_h, max_side=720)
 
     valid_inserts = [
-        (ts, path)
-        for ts, path in sorted(inserts, key=lambda x: x[0])
+        (ts, path, clip_sec)
+        for ts, path, clip_sec in sorted(inserts, key=lambda x: x[0])
         if 0.2 <= ts <= duration - 0.3 and path.exists()
     ]
     if not valid_inserts:
@@ -664,7 +700,7 @@ async def render_meme_video(
         cursor = 0.0
         seg_idx = 0
 
-        for ts, meme_src in valid_inserts:
+        for ts, meme_src, max_clip_sec in valid_inserts:
             part_dur = ts - cursor
             if part_dur >= 0.15:
                 seg_path = tmp_dir / f"seg_{seg_idx:03d}.mp4"
@@ -684,7 +720,7 @@ async def render_meme_video(
             meme_dur, _, _, meme_has_audio = await probe_video_info(
                 ffmpeg_path, ffprobe_path, meme_src
             )
-            clip_dur = min(meme_dur, MAX_MEME_CLIP_SECONDS)
+            clip_dur = min(meme_dur, max_clip_sec)
             meme_seg = tmp_dir / f"seg_{seg_idx:03d}.mp4"
             await normalize_segment(
                 ffmpeg_path,
@@ -758,7 +794,7 @@ def build_menu(session: UserSession) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                text="🤖 AI Авто-монтаж (Gemini + YouTube)",
+                text="🔥 TikTok AI-монтаж (UA/RU перебивки)",
                 callback_data="act_ai_auto",
             )
         ],
@@ -791,14 +827,14 @@ def status_text(session: UserSession) -> str:
     memes_count = len([m for m in session.memes if m.exists()])
     ai_ok = "✅ підключено" if get_clean_gemini_key() else "⚠️ додай GEMINI_API_KEY"
     return (
-        "🎬 <b>Video Meme Bot (AI + YouTube)</b> готовий!\n\n"
+        "🎬 <b>Video Meme Bot (TikTok стиль)</b> готовий!\n\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
         f"• Своїх мемів у бібліотеці: <b>{memes_count}</b>\n\n"
-        "<b>Як зробити монтаж на автоматі:</b>\n"
+        "<b>Як зробити монтаж у стилі TikTok-перебивок:</b>\n"
         "1. Натисни «Завантажити основне відео» і скинь ролик (до 20 МБ).\n"
-        "2. Натисни <b>«🤖 AI Авто-монтаж (Gemini + YouTube)»</b> — бот сам подивиться відео, "
-        "знайде смішні меми зі звуком на YouTube і змонтує готовий ролик!"
+        "2. Натисни <b>«🔥 TikTok AI-монтаж (UA/RU перебивки)»</b> — бот сам подивиться дії в кадрі, "
+        "підбере смішні візуальні меми (тварини, мультики, фільми, реакції) по 1.5–3 сек і змонтує готове відео!"
     )
 
 
@@ -858,7 +894,7 @@ async def cb_manual(callback: CallbackQuery) -> None:
     valid_memes = [m for m in session.memes if m.exists()]
     if not valid_memes:
         await callback.answer(
-            "Для ручного режиму додай хоча б 1 свій мем або тисни AI Авто-монтаж!",
+            "Для ручного режиму додай хоча б 1 свій мем або тисни TikTok AI-монтаж!",
             show_alert=True,
         )
         return
@@ -882,7 +918,7 @@ async def cb_ai_auto(callback: CallbackQuery) -> None:
         await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
         return
 
-    await callback.answer("Запускаю AI Авто-монтаж...")
+    await callback.answer("Запускаю TikTok AI-монтаж...")
     await run_ai_youtube_flow(callback.message, session)
 
 
@@ -918,7 +954,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
             dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
             await wait_msg.edit_text(
                 f"✅ Основне відео збережено ({dur:.1f} сек, {w}x{h}).\n"
-                "Тисни <b>«🤖 AI Авто-монтаж (Gemini + YouTube)»</b>!",
+                "Тисни <b>«🔥 TikTok AI-монтаж (UA/RU перебивки)»</b>!",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_menu(session),
             )
@@ -977,13 +1013,18 @@ async def handle_text(message: Message) -> None:
         return
 
     session.mode = "idle"
-    inserts = [(ts, valid_memes[i % len(valid_memes)]) for i, ts in enumerate(ts_list)]
+    inserts = [
+        (ts, valid_memes[i % len(valid_memes)], DEFAULT_MEME_CLIP_SECONDS)
+        for i, ts in enumerate(ts_list)
+    ]
     await run_manual_render(message, session, inserts)
 
 
 async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
     session.processing = True
-    progress = await message.answer("🧠 1/3: Gemini дивиться твоє відео та підбирає смішні меми...")
+    progress = await message.answer(
+        "🧠 1/3: Gemini дивиться твоє відео та підбирає динамічні TikTok-перебивки..."
+    )
     out_file = DATA_DIR / f"ai_result_{message.chat.id}_{os.getpid()}.mp4"
 
     try:
@@ -999,35 +1040,37 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
 
         if not plan:
             fallback_ts = await suggest_fallback_timestamps(
-                FFMPEG_PATH, session.main_video, dur, count=3
+                FFMPEG_PATH, session.main_video, dur, count=5
             )
             default_queries = [
-                "wait a minute meme",
-                "shocked cat huh meme",
-                "emotional damage meme",
-                "bruh sound effect meme",
+                "голлум моя прелесть мем",
+                "это фиаско братан мем",
+                "яка сумна новина мем",
+                "а ты хорош мем",
+                "что происходит мем",
             ]
             plan = [
                 {
                     "timestamp": ts,
                     "query": default_queries[i % len(default_queries)],
+                    "duration": DEFAULT_MEME_CLIP_SECONDS,
                     "reason": "авто-підбір",
                 }
                 for i, ts in enumerate(fallback_ts)
             ]
 
         plan_lines = "\n".join(
-            f"• <b>{p['timestamp']:.1f}с</b> — <i>{p['query']}</i>"
+            f"• <b>{p['timestamp']:.1f}с</b> ({p['duration']:.1f}с) — <i>{p['query']}</i>"
             for p in plan
         )
         await progress.edit_text(
-            f"🔎 2/3: Шукаю та качаю меми зі звуком з YouTube:\n{plan_lines}",
+            f"🔎 2/3: Шукаю та качаю перебивки з YouTube:\n{plan_lines}",
             parse_mode=ParseMode.HTML,
         )
 
         with tempfile.TemporaryDirectory(prefix="yt_memes_") as yt_tmp:
             yt_dir = Path(yt_tmp)
-            inserts: List[Tuple[float, Path]] = []
+            inserts: List[Tuple[float, Path, float]] = []
             used_queries: List[str] = []
             local_memes = [m for m in session.memes if m.exists()]
 
@@ -1038,8 +1081,8 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
                 if not meme_file and local_memes:
                     meme_file = local_memes[idx % len(local_memes)]
                 if meme_file and meme_file.exists():
-                    inserts.append((item["timestamp"], meme_file))
-                    used_queries.append(f"{item['timestamp']:.1f}с ({item['query']})")
+                    inserts.append((item["timestamp"], meme_file, item["duration"]))
+                    used_queries.append(f"{item['timestamp']:.1f}с — {item['query']}")
 
             if not inserts:
                 await progress.edit_text(
@@ -1050,7 +1093,7 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
                 )
                 return
 
-            await progress.edit_text("🎬 3/3: Монтую відео та підганяю звук і формат...")
+            await progress.edit_text("🎬 3/3: Монтую TikTok-нарізку та підганяю формат і звук...")
             await render_meme_video(
                 FFMPEG_PATH,
                 FFPROBE_PATH,
@@ -1068,7 +1111,7 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
             return
 
         await progress.edit_text("📤 Надсилаю готове відео...")
-        caption_text = "✅ AI-монтаж готовий!\nВставки:\n" + "\n".join(
+        caption_text = "🔥 TikTok AI-монтаж готовий!\nВставки:\n" + "\n".join(
             f"• {q}" for q in used_queries
         )
         await message.answer_video(
@@ -1091,10 +1134,10 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
 async def run_manual_render(
     message: Message,
     session: UserSession,
-    inserts: List[Tuple[float, Path]],
+    inserts: List[Tuple[float, Path, float]],
 ) -> None:
     session.processing = True
-    ts_pretty = ", ".join(f"{ts:.1f}с" for ts, _ in inserts)
+    ts_pretty = ", ".join(f"{ts:.1f}с" for ts, _, _ in inserts)
     progress = await message.answer(f"🎬 Вставляю твої меми на таймкодах: {ts_pretty}...")
     out_file = DATA_DIR / f"manual_result_{message.chat.id}_{os.getpid()}.mp4"
 
@@ -1142,7 +1185,7 @@ async def main() -> None:
     logger.info("Використовується FFmpeg: %s", FFMPEG_PATH)
 
     if get_clean_gemini_key():
-        logger.info("GEMINI_API_KEY знайдено — AI-аналіз відео активний.")
+        logger.info("GEMINI_API_KEY знайдено — TikTok AI-монтаж активний.")
     else:
         logger.warning("GEMINI_API_KEY не задано — працюватиме резервний авто-підбір.")
 
