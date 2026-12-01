@@ -1,4 +1,4 @@
-aiogram>=3.10.0
 google-genai>=1.0.0
 python-dotenv>=1.0.0
+aiogram>=3.13.0
 imageio-ffmpeg>=0.5.1
