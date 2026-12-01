@@ -15,8 +15,6 @@ from urllib.parse import quote_plus
 import aiohttp
 import yt_dlp
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramBadRequest,
@@ -32,6 +30,11 @@ from aiogram.types import (
     Message,
 )
 
+try:
+    from telethon import TelegramClient  # type: ignore
+except ImportError:
+    TelegramClient = None  # type: ignore
+
 # ==============================================================================
 # 1. НАЛАШТУВАННЯ ТА ЛОГУВАННЯ
 # ==============================================================================
@@ -42,21 +45,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("video-meme-bot")
 
-# Рекомендується задавати змінні у Railway -> Variables:
-# BOT_TOKEN, GEMINI_API_KEY, TG_BOT_API_URL, YT_COOKIES (або YT_COOKIES_B64)
+# Змінні у Railway -> Variables:
+# BOT_TOKEN, GEMINI_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH, YT_COOKIES (або YT_COOKIES_B64)
 DEFAULT_BOT_TOKEN = ""
 DEFAULT_GEMINI_API_KEY = ""
 
 DATA_DIR = Path("bot_data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEARNED_STYLE_PATH = DATA_DIR / "learned_style.json"
+TELETHON_SESSION_PATH = DATA_DIR / "telethon_bot"
 
 # Стандартний Bot API: 20 МБ вхід / 50 МБ вихід.
-# Local Bot API Server (--local): до 1000 МБ (1 ГБ) вхід і вихід.
+# Telethon MTProto: до 1000 МБ (1 ГБ) вхід і вихід без окремого сервера.
 STANDARD_DOWNLOAD_MB = 20
 STANDARD_UPLOAD_MB = 50
-LOCAL_DOWNLOAD_MB = 1000
-LOCAL_UPLOAD_MB = 1000
+MTPROTO_DOWNLOAD_MB = 1000
+MTPROTO_UPLOAD_MB = 1000
 
 # Формат TikTok/Reels перебивок: короткі динамічні вставки по 1.5–3.2 сек
 DEFAULT_MEME_CLIP_SECONDS = 2.4
@@ -86,6 +90,10 @@ FALLBACK_MEME_POOL = [
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
+FFMPEG_PATH: str = ""
+FFPROBE_PATH: Optional[str] = None
+TG_CLIENT: Optional[Any] = None
+
 
 def clean_secret(value: Optional[str]) -> str:
     """Прибирає випадкові пробіли, переноси рядків, лапки та невидимі символи."""
@@ -112,26 +120,29 @@ def get_clean_gemini_key(default_key: str = DEFAULT_GEMINI_API_KEY) -> str:
     return clean_secret(os.getenv("GEMINI_API_KEY") or default_key)
 
 
-def get_local_bot_api_url() -> str:
-    """Повертає URL локального сервера Telegram Bot API, якщо заданий у TG_BOT_API_URL."""
-    raw = (os.getenv("TG_BOT_API_URL") or "").strip().rstrip("/")
-    if not raw:
-        return ""
-    if not raw.startswith(("http://", "https://")):
-        raw = f"http://{raw}"
-    return raw
+def get_telegram_api_credentials() -> Tuple[Optional[int], str]:
+    """Повертає (api_id, api_hash) зі змінних Railway для Telethon MTProto."""
+    raw_id = clean_secret(os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID"))
+    raw_hash = clean_secret(os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH"))
+    if not raw_id or not raw_hash:
+        return None, ""
+    try:
+        return int(raw_id), raw_hash
+    except ValueError:
+        logger.warning("TELEGRAM_API_ID має бути числом, отримано: %s", raw_id)
+        return None, ""
 
 
-def is_local_api_enabled() -> bool:
-    return bool(get_local_bot_api_url())
+def is_mtproto_enabled() -> bool:
+    return TG_CLIENT is not None
 
 
 def get_max_download_mb() -> int:
-    return LOCAL_DOWNLOAD_MB if is_local_api_enabled() else STANDARD_DOWNLOAD_MB
+    return MTPROTO_DOWNLOAD_MB if is_mtproto_enabled() else STANDARD_DOWNLOAD_MB
 
 
 def get_max_upload_mb() -> int:
-    return LOCAL_UPLOAD_MB if is_local_api_enabled() else STANDARD_UPLOAD_MB
+    return MTPROTO_UPLOAD_MB if is_mtproto_enabled() else STANDARD_UPLOAD_MB
 
 
 def extract_video_url(text: str) -> Optional[str]:
@@ -188,10 +199,6 @@ def find_ffmpeg_binaries() -> Tuple[str, Optional[str]]:
         )
 
     return ffmpeg_path, ffprobe_path
-
-
-FFMPEG_PATH: str = ""
-FFPROBE_PATH: Optional[str] = None
 
 
 # ==============================================================================
@@ -294,7 +301,7 @@ def integrate_video_learning(
 
 
 # ==============================================================================
-# 3. СТАН КОРИСТУВАЧІВ І ЗАВАНТАЖЕННЯ З TELEGRAM (СТАНДАРТ + LOCAL API)
+# 3. СТАН КОРИСТУВАЧІВ І ЗАВАНТАЖЕННЯ/ВІДПРАВКА ФАЙЛІВ (AIOGRAM + TELETHON)
 # ==============================================================================
 
 
@@ -336,40 +343,59 @@ def user_memes_dir(user_id: int) -> Path:
     return d
 
 
-def normalize_local_file_path(file_path: str, bot_token: str) -> str:
-    """
-    Перетворює абсолютний шлях із контейнера telegram-bot-api
-    (наприклад, /var/lib/telegram-bot-api/<token>/videos/file_0.MP4)
-    у відносний шлях для HTTP-завантаження (videos/file_0.MP4).
-    """
-    cleaned = (file_path or "").strip()
-    if f"{bot_token}/" in cleaned:
-        return cleaned.split(f"{bot_token}/", 1)[1].lstrip("/")
-    cleaned = re.sub(r"^/var/lib/telegram-bot-api/[^/]+/", "", cleaned)
-    return cleaned.lstrip("/")
-
-
-async def fetch_telegram_file(bot: Bot, file_id: str, destination: Path) -> None:
+async def fetch_telegram_file(
+    bot: Bot, message: Message, file_id: str, file_size: int, destination: Path
+) -> None:
     """
     Завантажує файл із Telegram:
-    - якщо Local Bot API працює на спільному диску — копіює напряму;
-    - якщо Local Bot API на окремому контейнері Railway — качає по HTTP з приватного сервісу;
-    - у стандартному режимі використовує стандартний bot.download_file.
+    - до 19 МБ: швидко через стандартний Bot API;
+    - понад 19 МБ (до 1000 МБ): напряму через Telethon MTProto без окремого сервера.
     """
+    if file_size > 19 * 1024 * 1024:
+        if TG_CLIENT is None:
+            raise RuntimeError(
+                "Файл більший за 20 МБ, але Telethon не підключено. "
+                "Додай telethon у requirements.txt і TELEGRAM_API_ID / TELEGRAM_API_HASH у Railway."
+            )
+        tl_msg = await TG_CLIENT.get_messages(message.chat.id, ids=message.message_id)
+        if not tl_msg or not tl_msg.media:
+            raise RuntimeError("Telethon не зміг знайти медіа у цьому повідомленні.")
+        saved = await TG_CLIENT.download_media(tl_msg, file=str(destination))
+        if not saved or not destination.exists() or destination.stat().st_size == 0:
+            raise RuntimeError("Telethon не зміг зберегти відеофайл на диск.")
+        return
+
     tg_file = await bot.get_file(file_id)
-    file_path = tg_file.file_path or ""
-    local_candidate = Path(file_path)
+    await bot.download_file(tg_file.file_path, destination=destination)
 
-    if is_local_api_enabled() and local_candidate.is_absolute() and local_candidate.exists():
-        await asyncio.to_thread(shutil.copy2, local_candidate, destination)
+
+async def send_video_smart(
+    message: Message,
+    video_path: Path,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> None:
+    """
+    Надсилає готове відео:
+    - до 48 МБ: через aiogram із кнопками;
+    - понад 48 МБ (до 1000 МБ): через Telethon MTProto + меню окремим повідомленням.
+    """
+    size_mb = video_path.stat().st_size / (1024 * 1024)
+    if size_mb > 48 and TG_CLIENT is not None:
+        await TG_CLIENT.send_file(
+            message.chat.id,
+            file=str(video_path),
+            caption=caption[:1000],
+            supports_streaming=True,
+        )
+        await message.answer("👇 Обери наступну дію:", reply_markup=reply_markup)
         return
 
-    if is_local_api_enabled():
-        rel_path = normalize_local_file_path(file_path, bot.token)
-        await bot.download_file(rel_path, destination=destination)
-        return
-
-    await bot.download_file(file_path, destination=destination)
+    await message.answer_video(
+        video=FSInputFile(video_path),
+        caption=caption[:1000],
+        reply_markup=reply_markup,
+    )
 
 
 # ==============================================================================
@@ -473,7 +499,6 @@ async def extract_meme_clips_from_pack_video(
     segments_plan: List[Dict[str, Any]] = []
     size_mb = pack_video.stat().st_size / (1024 * 1024)
 
-    # Gemini Files API через прямий upload у пам'яті використовуємо для роликів до 80 МБ
     if api_key and size_mb <= 80:
         prompt = (
             f"Це відео-добірка мемів тривалістю {duration:.1f} секунд. "
@@ -729,7 +754,7 @@ async def _prepare_gemini_analysis_clip(
     ffmpeg_path: str, video_path: Path, tmp_dir: Path
 ) -> Path:
     """
-    Якщо основне відео велике (наприклад, 300–1000 МБ), створює легку копію 480p
+    Якщо основне відео велике (наприклад, 100–1000 МБ), створює легку копію 480p
     для швидкого та стабільного завантаження в Gemini API без перевантаження RAM.
     """
     size_mb = video_path.stat().st_size / (1024 * 1024)
@@ -1589,8 +1614,8 @@ def status_text(session: UserSession) -> str:
     avg_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
     max_dl = get_max_download_mb()
     api_mode = (
-        f"✅ Local Bot API (до {max_dl} МБ)"
-        if is_local_api_enabled()
+        f"✅ Telethon MTProto (до {max_dl} МБ)"
+        if is_mtproto_enabled()
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
@@ -1709,7 +1734,9 @@ async def run_learn_from_message_video(
     with tempfile.TemporaryDirectory(prefix="learn_vid_") as tmp:
         ref_path = Path(tmp) / "ref.mp4"
         try:
-            await fetch_telegram_file(bot, media.file_id, ref_path)
+            await fetch_telegram_file(
+                bot, message, media.file_id, media.file_size or 0, ref_path
+            )
             dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, ref_path)
             added = await extract_meme_clips_from_pack_video(
                 gemini_key,
@@ -1817,8 +1844,8 @@ async def handle_video(message: Message, bot: Bot) -> None:
     if file_size > max_dl_mb * 1024 * 1024:
         extra_hint = (
             ""
-            if is_local_api_enabled()
-            else "\nЩоб зняти ліміт 20 МБ і завантажувати до 1000 МБ, підключи Local Bot API Server (змінна <code>TG_BOT_API_URL</code>)."
+            if is_mtproto_enabled()
+            else "\nДодай <code>telethon</code> у requirements.txt та <code>TELEGRAM_API_ID</code> / <code>TELEGRAM_API_HASH</code> у Railway."
         )
         await message.answer(
             f"⚠️ Файл завеликий ({file_size / 1024 / 1024:.1f} МБ). "
@@ -1839,7 +1866,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
     try:
         if target_mode == "wait_main":
             dest = user_main_path(message.from_user.id)
-            await fetch_telegram_file(bot, media.file_id, dest)
+            await fetch_telegram_file(bot, message, media.file_id, file_size, dest)
             session.main_video = dest
             session.mode = "idle"
             dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
@@ -1853,7 +1880,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
             memes_dir = user_memes_dir(message.from_user.id)
             meme_idx = len(list(memes_dir.glob("*.mp4"))) + 1
             dest = memes_dir / f"meme_{meme_idx:03d}.mp4"
-            await fetch_telegram_file(bot, media.file_id, dest)
+            await fetch_telegram_file(bot, message, media.file_id, file_size, dest)
             session.memes.append(dest)
             dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
             await wait_msg.edit_text(
@@ -2029,8 +2056,7 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         if size_mb > max_up_mb:
             await progress.edit_text(
-                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (поточний ліміт відправки — {max_up_mb} МБ). "
-                "Спробуй коротше відео або підключи Local Bot API."
+                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (поточний ліміт відправки — {max_up_mb} МБ)."
             )
             return
 
@@ -2038,9 +2064,10 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
         caption_text = "🔥 TikTok AI-монтаж готовий!\nВставки:\n" + "\n".join(
             f"• {q}" for q in used_queries
         )
-        await message.answer_video(
-            video=FSInputFile(out_file),
-            caption=caption_text[:1000],
+        await send_video_smart(
+            message,
+            out_file,
+            caption=caption_text,
             reply_markup=build_menu(session),
         )
         await progress.delete()
@@ -2082,8 +2109,9 @@ async def run_manual_render(
             return
 
         await progress.edit_text("📤 Надсилаю готове відео...")
-        await message.answer_video(
-            video=FSInputFile(out_file),
+        await send_video_smart(
+            message,
+            out_file,
             caption=f"✅ Готово! Вставки мемів: {ts_pretty}",
             reply_markup=build_menu(session),
         )
@@ -2104,8 +2132,28 @@ async def run_manual_render(
 # ==============================================================================
 
 
+async def init_telethon(token: str) -> None:
+    global TG_CLIENT
+    api_id, api_hash = get_telegram_api_credentials()
+    if TelegramClient is None:
+        logger.warning("Бібліотека telethon не встановлена (ліміт 20 МБ). Додай telethon у requirements.txt.")
+        return
+    if not api_id or not api_hash:
+        logger.warning("TELEGRAM_API_ID або TELEGRAM_API_HASH не задані (ліміт 20 МБ).")
+        return
+
+    try:
+        client = TelegramClient(str(TELETHON_SESSION_PATH), api_id, api_hash)
+        await client.start(bot_token=token)
+        TG_CLIENT = client
+        logger.info("Telethon MTProto підключено успішно (ліміт файлів до %s МБ).", MTPROTO_DOWNLOAD_MB)
+    except Exception as exc:
+        logger.error("Не вдалося запустити Telethon MTProto: %s", exc)
+        TG_CLIENT = None
+
+
 async def main() -> None:
-    global FFMPEG_PATH, FFPROBE_PATH
+    global FFMPEG_PATH, FFPROBE_PATH, TG_CLIENT
     FFMPEG_PATH, FFPROBE_PATH = find_ffmpeg_binaries()
     logger.info("Використовується FFmpeg: %s", FFMPEG_PATH)
 
@@ -2123,27 +2171,9 @@ async def main() -> None:
         logger.warning("GEMINI_API_KEY не задано — працюватиме резервний авто-підбір.")
 
     token = get_clean_bot_token()
-    local_api_url = get_local_bot_api_url()
+    await init_telethon(token)
 
-    if local_api_url:
-        logger.info(
-            "Підключено Local Bot API Server: %s (ліміт до %s МБ)",
-            local_api_url,
-            LOCAL_DOWNLOAD_MB,
-        )
-        session = AiohttpSession(
-            api=TelegramAPIServer.from_base(local_api_url, is_local=False),
-            timeout=600,
-        )
-        bot = Bot(token=token, session=session)
-    else:
-        logger.info(
-            "Використовується стандартний Telegram Bot API (ліміт до %s МБ). "
-            "Для файлів до 1000 МБ задай TG_BOT_API_URL.",
-            STANDARD_DOWNLOAD_MB,
-        )
-        bot = Bot(token=token)
-
+    bot = Bot(token=token)
     dp = Dispatcher()
     dp.include_router(router)
 
@@ -2157,6 +2187,8 @@ async def main() -> None:
             type(exc).__name__,
         )
         await bot.session.close()
+        if TG_CLIENT is not None:
+            await TG_CLIENT.disconnect()
         raise SystemExit(1) from exc
 
     try:
@@ -2165,18 +2197,21 @@ async def main() -> None:
         logger.warning("Не вдалося очистити webhook: %s", exc)
 
     logger.info("Бот запущено! Старт polling...")
-    while True:
-        try:
-            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-            break
-        except (TelegramUnauthorizedError, TelegramNotFound) as exc:
-            logger.error("Помилка токена під час роботи (%s). Зупинка.", type(exc).__name__)
-            break
-        except Exception as exc:
-            logger.warning("Помилка опитування Telegram (очікування 15 сек): %s", exc)
-            await asyncio.sleep(15)
-
-    await bot.session.close()
+    try:
+        while True:
+            try:
+                await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+                break
+            except (TelegramUnauthorizedError, TelegramNotFound) as exc:
+                logger.error("Помилка токена під час роботи (%s). Зупинка.", type(exc).__name__)
+                break
+            except Exception as exc:
+                logger.warning("Помилка опитування Telegram (очікування 15 сек): %s", exc)
+                await asyncio.sleep(15)
+    finally:
+        await bot.session.close()
+        if TG_CLIENT is not None:
+            await TG_CLIENT.disconnect()
 
 
 if __name__ == "__main__":
