@@ -336,11 +336,24 @@ def user_memes_dir(user_id: int) -> Path:
     return d
 
 
+def normalize_local_file_path(file_path: str, bot_token: str) -> str:
+    """
+    Перетворює абсолютний шлях із контейнера telegram-bot-api
+    (наприклад, /var/lib/telegram-bot-api/<token>/videos/file_0.MP4)
+    у відносний шлях для HTTP-завантаження (videos/file_0.MP4).
+    """
+    cleaned = (file_path or "").strip()
+    if f"{bot_token}/" in cleaned:
+        return cleaned.split(f"{bot_token}/", 1)[1].lstrip("/")
+    cleaned = re.sub(r"^/var/lib/telegram-bot-api/[^/]+/", "", cleaned)
+    return cleaned.lstrip("/")
+
+
 async def fetch_telegram_file(bot: Bot, file_id: str, destination: Path) -> None:
     """
     Завантажує файл із Telegram:
     - якщо Local Bot API працює на спільному диску — копіює напряму;
-    - якщо Local Bot API на окремому контейнері Railway — качає по HTTP;
+    - якщо Local Bot API на окремому контейнері Railway — качає по HTTP з приватного сервісу;
     - у стандартному режимі використовує стандартний bot.download_file.
     """
     tg_file = await bot.get_file(file_id)
@@ -349,6 +362,11 @@ async def fetch_telegram_file(bot: Bot, file_id: str, destination: Path) -> None
 
     if is_local_api_enabled() and local_candidate.is_absolute() and local_candidate.exists():
         await asyncio.to_thread(shutil.copy2, local_candidate, destination)
+        return
+
+    if is_local_api_enabled():
+        rel_path = normalize_local_file_path(file_path, bot.token)
+        await bot.download_file(rel_path, destination=destination)
         return
 
     await bot.download_file(file_path, destination=destination)
@@ -2114,7 +2132,8 @@ async def main() -> None:
             LOCAL_DOWNLOAD_MB,
         )
         session = AiohttpSession(
-            api=TelegramAPIServer.from_base(local_api_url, is_local=True)
+            api=TelegramAPIServer.from_base(local_api_url, is_local=False),
+            timeout=600,
         )
         bot = Bot(token=token, session=session)
     else:
