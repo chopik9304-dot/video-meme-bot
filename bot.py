@@ -1,22 +1,17 @@
 import asyncio
-import html
 import json
 import logging
 import os
-import random
 import re
 import shutil
-import socket
-import subprocess
 import tempfile
-import time
-import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramNotFound, TelegramUnauthorizedError
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
@@ -25,625 +20,771 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
-load_dotenv()
+# ==============================================================================
+# 1. НАЛАШТУВАННЯ ТА ЛОГУВАННЯ
+# ==============================================================================
 
-DEFAULT_BOT_TOKEN = "9107984903:AAGwOaGt5J5GH8MjT30PZhEaTØF6Ksgs9k4"
-BOT_TOKEN = (DEFAULT_BOT_TOKEN or os.getenv("BOT_TOKEN") or "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
-TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
-LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("video-meme-bot")
 
-if not GEMINI_API_KEY:
-    raise RuntimeError("Потрібно задати GEMINI_API_KEY у змінних середовища або .env")
+# Рекомендується задавати токен у Railway -> Variables -> BOT_TOKEN.
+# Залиш DEFAULT_BOT_TOKEN порожнім, якщо використовуєш Variables.
+DEFAULT_BOT_TOKEN = ""
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+DATA_DIR = Path("bot_data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-BASE_DIR = Path(__file__).parent
-MEMES_DIR = BASE_DIR / "memes"
-WORK_DIR = BASE_DIR / "work"
-MEMES_DIR.mkdir(exist_ok=True)
-WORK_DIR.mkdir(exist_ok=True)
-INDEX_FILE = MEMES_DIR / "index.json"
-LOGOUT_MARKER = MEMES_DIR / ".cloud_logged_out"
-
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-router = Router()
-
-USER_STATE: dict[int, dict] = {}
-LOCAL_API_PROC: subprocess.Popen | None = None
-
-STYLE_PROMPTS = {
-    "shorts": (
-        "Стиль: Динамічний Shorts / TikTok / Reels. "
-        "Зроби яскраву вставку-гачок у перші 2–5 секунд, далі вставляй меми кожні 5–9 секунд "
-        "на емоційних фразах, паузах або несподіваних моментах."
-    ),
-    "vlog": (
-        "Стиль: Розмовна історія / Влог. "
-        "Вставляй меми рідше (раз на 15–25 секунд) суто під жарти, панчлайни, "
-        "емоційні реакції або переходи між думками."
-    ),
-    "beat": (
-        "Стиль: Під біт / Екшн. "
-        "Прив'язуй вставки до різких змін сцен, піків звуку, падінь, фейлів або сильних ударів ритму."
-    ),
-}
+MAX_STANDARD_DOWNLOAD_MB = 20
+MAX_STANDARD_UPLOAD_MB = 50
 
 
-def get_ffmpeg_bin() -> str:
-    system_ffmpeg = shutil.which("ffmpeg")
-    if system_ffmpeg:
-        return system_ffmpeg
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as e:
-        raise RuntimeError("FFmpeg не знайдено в системі!") from e
+def get_clean_bot_token(default_token: str = DEFAULT_BOT_TOKEN) -> str:
+    """Повертає очищений і перевірений Telegram BOT_TOKEN."""
+    raw_token = os.getenv("BOT_TOKEN") or default_token or ""
+    cleaned = re.sub(r"[\s\"'\u200b\ufeff]+", "", raw_token)
+
+    if not cleaned:
+        raise ValueError(
+            "BOT_TOKEN порожній! Додай змінну BOT_TOKEN у Railway -> Variables."
+        )
+
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", cleaned):
+        raise ValueError(
+            f"Неправильний формат BOT_TOKEN (довжина: {len(cleaned)}). "
+            "Перевір, чи немає кирилиці, обрізаних цифр або зайвого тексту."
+        )
+
+    return cleaned
 
 
-FFMPEG_BIN = get_ffmpeg_bin()
+def find_ffmpeg_binaries() -> Tuple[str, Optional[str]]:
+    """Знаходить шляхи до ffmpeg та ffprobe (системні або з imageio_ffmpeg)."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
 
-
-def _wait_for_port(host: str, port: int, timeout: float = 20.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    if not ffmpeg_path:
         try:
-            with socket.create_connection((host, port), timeout=1.0):
-                return True
-        except OSError:
-            time.sleep(0.5)
-    return False
+            import imageio_ffmpeg  # type: ignore
+
+            ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception as exc:
+            logger.warning("Не вдалося завантажити imageio_ffmpeg: %s", exc)
+
+    if not ffmpeg_path:
+        raise RuntimeError(
+            "FFmpeg не знайдено! Додай imageio-ffmpeg у requirements.txt."
+        )
+
+    return ffmpeg_path, ffprobe_path
 
 
-async def ensure_local_bot_api() -> str:
-    global LOCAL_API_PROC
+FFMPEG_PATH: str = ""
+FFPROBE_PATH: Optional[str] = None
 
-    if LOCAL_API_URL:
-        return LOCAL_API_URL
 
-    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        return ""
+# ==============================================================================
+# 2. СТАН КОРИСТУВАЧІВ
+# ==============================================================================
 
-    tg_bin = shutil.which("telegram-bot-api")
-    if not tg_bin:
-        logging.warning("Бінарник telegram-bot-api не знайдено, працюємо через стандартний API (до 20 МБ).")
-        return ""
 
-    if not LOGOUT_MARKER.exists():
-        logging.info("Виконую вихід бота з хмарного API Telegram перед переходом на Local Bot API...")
-        cloud_bot = Bot(token=BOT_TOKEN)
+@dataclass
+class UserSession:
+    mode: str = "idle"  # idle | wait_main | wait_meme | wait_timestamps
+    main_video: Optional[Path] = None
+    memes: List[Path] = field(default_factory=list)
+    processing: bool = False
+
+
+SESSIONS: dict[int, UserSession] = {}
+
+
+def get_session(user_id: int) -> UserSession:
+    if user_id not in SESSIONS:
+        user_dir = DATA_DIR / str(user_id)
+        memes_dir = user_dir / "memes"
+        memes_dir.mkdir(parents=True, exist_ok=True)
+        existing_memes = sorted(memes_dir.glob("*.mp4"))
+        main_path = user_dir / "main.mp4"
+        SESSIONS[user_id] = UserSession(
+            main_video=main_path if main_path.exists() else None,
+            memes=existing_memes,
+        )
+    return SESSIONS[user_id]
+
+
+def user_main_path(user_id: int) -> Path:
+    d = DATA_DIR / str(user_id)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "main.mp4"
+
+
+def user_memes_dir(user_id: int) -> Path:
+    d = DATA_DIR / str(user_id) / "memes"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# ==============================================================================
+# 3. ПАРСИНГ ТАЙМКОДІВ ТА РОБОТА З FFmpeg
+# ==============================================================================
+
+
+def parse_timestamps(text: str, max_duration: Optional[float] = None) -> List[float]:
+    """
+    Парсить таймкоди з тексту.
+    Приклади: "5, 18", "0:05 0:18", "00:05, 01:12.5", "3.5; 10"
+    """
+    tokens = re.findall(r"\d+(?::\d+){0,2}(?:\.\d+)?", text)
+    result: List[float] = []
+
+    for tok in tokens:
+        parts = tok.split(":")
         try:
-            await cloud_bot.log_out()
-            logging.info("Успішний вихід із хмарного API Telegram.")
-        except Exception as e:
-            logging.info("Вихід із хмарного API пропущено або вже виконано раніше: %s", e)
-        finally:
-            await cloud_bot.session.close()
-        LOGOUT_MARKER.write_text("ok", encoding="utf-8")
+            if len(parts) == 1:
+                sec = float(parts[0])
+            elif len(parts) == 2:
+                sec = int(parts[0]) * 60 + float(parts[1])
+            elif len(parts) == 3:
+                sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            else:
+                continue
+        except ValueError:
+            continue
 
-    work_dir = Path("/var/lib/telegram-bot-api")
-    temp_dir = Path("/tmp/telegram-bot-api")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir.mkdir(parents=True, exist_ok=True)
+        if sec < 0.2:
+            continue
+        if max_duration is not None and sec >= max_duration - 0.3:
+            continue
+        result.append(round(sec, 2))
 
-    cmd = [
-        tg_bin,
-        "--local",
-        "--http-port=8081",
-        "--http-ip-address=127.0.0.1",
-        f"--dir={work_dir}",
-        f"--temp-dir={temp_dir}",
-        f"--api-id={TELEGRAM_API_ID}",
-        f"--api-hash={TELEGRAM_API_HASH}",
-    ]
-
-    if shutil.which("id"):
-        res = subprocess.run(["id", "-u", "telegram-bot-api"], capture_output=True, text=True)
-        if res.returncode == 0:
-            subprocess.run(["chown", "-R", "telegram-bot-api:telegram-bot-api", str(work_dir), str(temp_dir)], check=False)
-            cmd += ["--username=telegram-bot-api", "--groupname=telegram-bot-api"]
-
-    logging.info("Запускаю вбудований Telegram Local Bot API Server (ліміт 2 ГБ)...")
-    LOCAL_API_PROC = subprocess.Popen(cmd)
-
-    ready = await asyncio.to_thread(_wait_for_port, "127.0.0.1", 8081, 20.0)
-    if not ready:
-        raise RuntimeError("Не вдалося запустити локальний сервер Telegram Bot API на порту 8081.")
-
-    logging.info("Telegram Local Bot API готовий до роботи на http://127.0.0.1:8081")
-    return "http://127.0.0.1:8081"
+    unique_sorted = sorted(set(result))
+    filtered: List[float] = []
+    for t in unique_sorted:
+        if not filtered or (t - filtered[-1]) >= 0.5:
+            filtered.append(t)
+    return filtered
 
 
-def load_index() -> dict[str, list[str]]:
-    if not INDEX_FILE.exists():
-        return {}
-    return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-
-
-def save_index(data: dict[str, list[str]]) -> None:
-    INDEX_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def get_meme_by_tag(tag: str) -> Path | None:
-    index = load_index()
-    files = index.get(tag.lower().strip(), [])
-    existing = [MEMES_DIR / f for f in files if (MEMES_DIR / f).exists()]
-    if not existing:
-        return None
-    return random.choice(existing)
-
-
-async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
+async def run_subprocess(*cmd: str) -> Tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await proc.communicate()
-    return proc.returncode, stdout.decode(errors="ignore"), stderr.decode(errors="ignore")
+    return (
+        proc.returncode or 0,
+        stdout.decode("utf-8", errors="replace"),
+        stderr.decode("utf-8", errors="replace"),
+    )
 
 
-async def probe_video(path: Path) -> dict:
-    cmd = [FFMPEG_BIN, "-hide_banner", "-i", str(path)]
-    _, _, err = await run_cmd(cmd)
+async def probe_video_info(
+    ffmpeg_path: str, ffprobe_path: Optional[str], video_path: Path
+) -> Tuple[float, int, int, bool]:
+    """
+    Повертає (duration_sec, width, height, has_audio).
+    Працює навіть без ffprobe (парсить вивід ffmpeg -i).
+    """
+    if ffprobe_path:
+        code, out, _ = await run_subprocess(
+            ffprobe_path,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type,width,height",
+            "-of",
+            "json",
+            str(video_path),
+        )
+        if code == 0 and out.strip():
+            try:
+                data = json.loads(out)
+                duration = float(data.get("format", {}).get("duration", 0.0))
+                width, height, has_audio = 720, 1280, False
+                for st in data.get("streams", []):
+                    if st.get("codec_type") == "video":
+                        width = int(st.get("width") or width)
+                        height = int(st.get("height") or height)
+                    elif st.get("codec_type") == "audio":
+                        has_audio = True
+                if duration > 0:
+                    return duration, width, height, has_audio
+            except Exception:
+                pass
 
+    _, _, err = await run_subprocess(ffmpeg_path, "-i", str(video_path))
     dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
-    duration = 0.0
+    duration = 10.0
     if dur_match:
-        h, m, s = int(dur_match.group(1)), int(dur_match.group(2)), float(dur_match.group(3))
-        duration = h * 3600 + m * 60 + s
+        h, m, s = dur_match.groups()
+        duration = int(h) * 3600 + int(m) * 60 + float(s)
 
-    width, height = 1080, 1920
-    video_line = re.search(r"Stream #.*Video:.*", err)
-    if video_line:
-        res_match = re.search(r",\s*(\d{2,5})x(\d{2,5}) ", video_line.group(0))
-        if res_match:
-            width = int(res_match.group(1))
-            height = int(res_match.group(2))
-
-    rot_match = re.search(r"rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees", err)
-    if not rot_match:
-        rot_match = re.search(r"rotate\s*:\s*(-?\d+)", err)
-    if rot_match:
-        angle = abs(int(round(float(rot_match.group(1))))) % 360
-        if angle in (90, 270):
-            width, height = height, width
-
-    has_audio = bool(re.search(r"Stream #.*Audio:", err))
-
-    width -= width % 2
-    height -= height % 2
-    return {"width": width, "height": height, "duration": duration, "has_audio": has_audio}
+    res_match = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", err)
+    width, height = (int(res_match.group(1)), int(res_match.group(2))) if res_match else (720, 1280)
+    has_audio = bool(re.search(r"Stream #\d+:\d+.*Audio:", err))
+    return duration, width, height, has_audio
 
 
-async def normalize_clip(
+def clamp_dimensions(width: int, height: int, max_side: int = 720) -> Tuple[int, int]:
+    """Зменшує роздільну здатність до парних чисел (економія RAM на Railway)."""
+    scale = min(1.0, max_side / max(width, height, 1))
+    w = max(2, int(round(width * scale / 2)) * 2)
+    h = max(2, int(round(height * scale / 2)) * 2)
+    return w, h
+
+
+async def normalize_segment(
+    ffmpeg_path: str,
     src: Path,
     dst: Path,
     width: int,
     height: int,
     has_audio: bool,
-    start: float | None = None,
-    end: float | None = None,
+    start: Optional[float] = None,
+    duration: Optional[float] = None,
 ) -> None:
+    """Нормалізує відео-фрагмент під єдині параметри для надійного склеювання."""
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+        "fps=30,format=yuv420p"
     )
-    cmd = [FFMPEG_BIN, "-y"]
+
+    cmd = [ffmpeg_path, "-y"]
     if start is not None:
         cmd += ["-ss", f"{start:.3f}"]
     cmd += ["-i", str(src)]
-    if start is not None and end is not None:
-        cmd += ["-t", f"{max(0.1, end - start):.3f}"]
+    if duration is not None:
+        cmd += ["-t", f"{duration:.3f}"]
 
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
 
-    cmd += ["-vf", vf]
-    if has_audio:
-        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
-    else:
-        cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
-
     cmd += [
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        "-video_track_timescale", "30000",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-movflags", "+faststart",
-        str(dst),
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-pix_fmt",
+        "yuv420p",
     ]
-    code, _, err = await run_cmd(cmd)
+
+    if has_audio:
+        cmd += ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"]
+    else:
+        cmd += [
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-shortest",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+        ]
+
+    cmd += ["-movflags", "+faststart", str(dst)]
+
+    code, _, err = await run_subprocess(*cmd)
     if code != 0:
-        raise RuntimeError(f"Помилка FFmpeg під час обробки фрагмента: {err[-400:]}")
+        raise RuntimeError(f"Помилка FFmpeg під час обробки сегмента:\n{err[-600:]}")
 
 
-async def render_montage(main_video: Path, cuts: list[tuple[float, Path]], output_path: Path) -> None:
-    main_info = await probe_video(main_video)
-    width = main_info["width"]
-    height = main_info["height"]
-    duration = main_info["duration"]
-    main_has_audio = main_info["has_audio"]
+async def suggest_auto_timestamps(
+    ffmpeg_path: str,
+    main_video: Path,
+    duration: float,
+    meme_count: int,
+) -> List[float]:
+    """
+    Автоматично визначає моменти для вставок мемів:
+    1) Шукає зміни сцен через FFmpeg.
+    2) Якщо не знайдено або коротке відео — рівномірно розподіляє по відео.
+    """
+    target_inserts = max(1, min(meme_count, max(1, int(duration // 6))))
+    target_inserts = min(target_inserts, 5)
 
-    valid_cuts: list[tuple[float, Path]] = []
-    for ts, meme_path in sorted(cuts, key=lambda x: x[0]):
-        if 0.4 <= ts <= max(0.5, duration - 0.4):
-            if not valid_cuts or (ts - valid_cuts[-1][0]) >= 1.2:
-                valid_cuts.append((ts, meme_path))
+    _, _, err = await run_subprocess(
+        ffmpeg_path,
+        "-i",
+        str(main_video),
+        "-vf",
+        "select='gt(scene,0.35)',showinfo",
+        "-f",
+        "null",
+        "-",
+    )
+    scene_times = [
+        round(float(m), 2)
+        for m in re.findall(r"pts_time:(\d+(?:\.\d+)?)", err)
+        if 1.0 <= float(m) <= max(1.5, duration - 1.0)
+    ]
 
-    if not valid_cuts:
-        raise RuntimeError("Не вдалося підібрати жодного коректного таймкоду в межах тривалості відео.")
+    chosen: List[float] = []
+    min_gap = max(2.0, duration / (target_inserts + 1.5))
+    for t in scene_times:
+        if not chosen or (t - chosen[-1]) >= min_gap:
+            chosen.append(t)
+        if len(chosen) >= target_inserts:
+            break
 
-    with tempfile.TemporaryDirectory(dir=WORK_DIR) as tmp:
+    if chosen:
+        return chosen
+
+    step = duration / (target_inserts + 1)
+    return [round(step * (i + 1), 2) for i in range(target_inserts)]
+
+
+async def render_meme_video(
+    ffmpeg_path: str,
+    ffprobe_path: Optional[str],
+    main_video: Path,
+    memes: List[Path],
+    timestamps: List[float],
+    output_path: Path,
+) -> None:
+    """Вставляє меми у вказані таймкоди основного відео та склеює результат."""
+    duration, orig_w, orig_h, main_has_audio = await probe_video_info(
+        ffmpeg_path, ffprobe_path, main_video
+    )
+    target_w, target_h = clamp_dimensions(orig_w, orig_h, max_side=720)
+
+    valid_ts = [t for t in sorted(timestamps) if 0.2 <= t <= duration - 0.3]
+    if not valid_ts:
+        valid_ts = [round(duration / 2, 2)]
+
+    with tempfile.TemporaryDirectory(prefix="meme_render_") as tmp:
         tmp_dir = Path(tmp)
-        clips: list[Path] = []
+        segments: List[Path] = []
         cursor = 0.0
-        idx = 0
+        seg_idx = 0
 
-        for ts, meme_path in valid_cuts:
-            seg_path = tmp_dir / f"clip_{idx:03d}.mp4"
-            await normalize_clip(main_video, seg_path, width, height, main_has_audio, start=cursor, end=ts)
-            clips.append(seg_path)
-            idx += 1
+        for i, ts in enumerate(valid_ts):
+            part_dur = ts - cursor
+            if part_dur >= 0.15:
+                seg_path = tmp_dir / f"seg_{seg_idx:03d}.mp4"
+                await normalize_segment(
+                    ffmpeg_path,
+                    main_video,
+                    seg_path,
+                    target_w,
+                    target_h,
+                    main_has_audio,
+                    start=cursor,
+                    duration=part_dur,
+                )
+                segments.append(seg_path)
+                seg_idx += 1
 
-            meme_info = await probe_video(meme_path)
-            meme_norm = tmp_dir / f"clip_{idx:03d}.mp4"
-            await normalize_clip(meme_path, meme_norm, width, height, meme_info["has_audio"])
-            clips.append(meme_norm)
-            idx += 1
+            meme_src = memes[i % len(memes)]
+            _, _, _, meme_has_audio = await probe_video_info(
+                ffmpeg_path, ffprobe_path, meme_src
+            )
+            meme_seg = tmp_dir / f"seg_{seg_idx:03d}.mp4"
+            await normalize_segment(
+                ffmpeg_path,
+                meme_src,
+                meme_seg,
+                target_w,
+                target_h,
+                meme_has_audio,
+            )
+            segments.append(meme_seg)
+            seg_idx += 1
             cursor = ts
 
-        if cursor < duration - 0.15:
-            tail_path = tmp_dir / f"clip_{idx:03d}.mp4"
-            await normalize_clip(main_video, tail_path, width, height, main_has_audio, start=cursor, end=duration)
-            clips.append(tail_path)
+        tail_dur = duration - cursor
+        if tail_dur >= 0.15:
+            tail_path = tmp_dir / f"seg_{seg_idx:03d}.mp4"
+            await normalize_segment(
+                ffmpeg_path,
+                main_video,
+                tail_path,
+                target_w,
+                target_h,
+                main_has_audio,
+                start=cursor,
+                duration=tail_dur,
+            )
+            segments.append(tail_path)
 
-        list_file = tmp_dir / "list.txt"
-        list_file.write_text(
-            "\n".join(f"file '{c.as_posix()}'" for c in clips),
-            encoding="utf-8",
-        )
+        concat_file = tmp_dir / "concat.txt"
+        concat_lines = [f"file '{p.resolve().as_posix()}'" for p in segments]
+        concat_file.write_text("\n".join(concat_lines), encoding="utf-8")
 
-        concat_cmd = [
-            FFMPEG_BIN, "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(list_file),
-            "-c", "copy",
-            "-movflags", "+faststart",
+        code, _, err = await run_subprocess(
+            ffmpeg_path,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_file),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
             str(output_path),
-        ]
-        code, _, err = await run_cmd(concat_cmd)
+        )
         if code != 0:
-            raise RuntimeError(f"Помилка склеювання відео: {err[-400:]}")
+            raise RuntimeError(f"Помилка склеювання FFmpeg:\n{err[-600:]}")
 
 
-def parse_manual_cuts(text: str) -> tuple[list[tuple[float, Path]], list[str]]:
-    cuts: list[tuple[float, Path]] = []
-    missing_tags: list[str] = []
+# ==============================================================================
+# 4. КЛАВІАТУРА ТА ОБРОБНИКИ TELEGRAM
+# ==============================================================================
 
-    for line in text.strip().splitlines():
-        match = re.match(r"^\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s+(.+?)\s*$", line)
-        if not match:
-            continue
-        mins = int(match.group(1)) if match.group(1) else 0
-        secs = float(match.group(2))
-        tag = match.group(3).strip().lower()
-        total_sec = mins * 60 + secs
-
-        meme = get_meme_by_tag(tag)
-        if meme:
-            cuts.append((total_sec, meme))
-        else:
-            missing_tags.append(tag)
-
-    return cuts, missing_tags
+router = Router()
 
 
-def _gemini_analyze_sync(video_path: Path, duration: float, tags: list[str], style_key: str) -> list[dict]:
-    uploaded = gemini_client.files.upload(file=str(video_path))
-    try:
-        while str(uploaded.state).endswith("PROCESSING"):
-            time.sleep(2)
-            uploaded = gemini_client.files.get(name=uploaded.name)
+def build_menu(session: UserSession) -> InlineKeyboardMarkup:
+    main_status = "✅" if (session.main_video and session.main_video.exists()) else "⬜"
+    memes_count = len([m for m in session.memes if m.exists()])
 
-        if str(uploaded.state).endswith("FAILED"):
-            raise RuntimeError("Gemini не зміг обробити відеофайл.")
-
-        prompt = (
-            f"Ти — професійний режисер монтажу смішних відео. Тривалість відео: {duration:.1f} секунд.\n"
-            f"{STYLE_PROMPTS[style_key]}\n"
-            f"Доступні теги мемів у базі користувача: {', '.join(tags)}.\n"
-            "Проаналізуй відеоряд, голос, паузи та ритм. Підбери найкращі моменти для врізок.\n"
-            "Поверни ВИКЛЮЧНО JSON-масив об'єктів формату:\n"
-            '[{"time": 4.5, "tag": "шок", "reason": "коротко чому тут"}]\n'
-            "Правила:\n"
-            "1. Використовуй ЛИШЕ теги зі списку доступних.\n"
-            f"2. Значення time у секундах має бути строго між 1.0 та {max(1.5, duration - 1.0):.1f}.\n"
-            "3. Між сусідніми вставками має бути щонайменше 3 секунди."
-        )
-
-        response = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[uploaded, prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        return json.loads(response.text)
-    finally:
-        try:
-            gemini_client.files.delete(name=uploaded.name)
-        except Exception:
-            pass
-
-
-async def ai_pick_cuts(video_path: Path, style_key: str) -> tuple[list[tuple[float, Path]], list[str]]:
-    index = load_index()
-    available_tags = [tag for tag, files in index.items() if any((MEMES_DIR / f).exists() for f in files)]
-    if not available_tags:
-        raise RuntimeError("База мемів порожня! Спочатку додай меми командою /add тег.")
-
-    info = await probe_video(video_path)
-    plan = await asyncio.to_thread(
-        _gemini_analyze_sync, video_path, info["duration"], available_tags, style_key
-    )
-
-    cuts: list[tuple[float, Path]] = []
-    report_lines: list[str] = []
-    for item in plan:
-        ts = float(item.get("time", 0))
-        tag = str(item.get("tag", "")).lower().strip()
-        reason = html.escape(str(item.get("reason", "")))
-        meme = get_meme_by_tag(tag)
-        if meme:
-            cuts.append((ts, meme))
-            mm, ss = divmod(int(ts), 60)
-            report_lines.append(f"• <code>{mm}:{ss:02d}</code> — <b>{html.escape(tag)}</b> ({reason})")
-
-    return cuts, report_lines
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"{main_status} Завантажити основне відео",
+                callback_data="act_main",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🎭 Додати мем-кліп (зараз: {memes_count})",
+                callback_data="act_meme",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⏱ Монтаж по таймкодах",
+                callback_data="act_manual",
+            ),
+            InlineKeyboardButton(
+                text="🤖 Авто-монтаж",
+                callback_data="act_auto",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🗑 Очистити меми",
+                callback_data="act_clear_memes",
+            )
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def mode_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✍️ Вказати таймкоди вручну", callback_data="mode:manual")],
-            [InlineKeyboardButton(text="⚡ Авто: Динамічний Shorts", callback_data="mode:shorts")],
-            [InlineKeyboardButton(text="🎬 Авто: Розмовний / Влог", callback_data="mode:vlog")],
-            [InlineKeyboardButton(text="🎵 Авто: Під біт / Екшн", callback_data="mode:beat")],
-        ]
+def status_text(session: UserSession) -> str:
+    main_ok = "✅ завантажено" if (session.main_video and session.main_video.exists()) else "❌ ще немає"
+    memes_count = len([m for m in session.memes if m.exists()])
+    return (
+        "🎬 <b>Video Meme Bot</b> готовий до роботи!\n\n"
+        f"• Основне відео: <b>{main_ok}</b>\n"
+        f"• Мем-кліпів у бібліотеці: <b>{memes_count}</b>\n\n"
+        "<b>Як зробити монтаж:</b>\n"
+        "1. Натисни «Завантажити основне відео» і скинь ролик (до 20 МБ).\n"
+        "2. Натисни «Додати мем-кліп» і скинь 1 або кілька мемів.\n"
+        "3. Обери «Монтаж по таймкодах» (наприклад, <code>0:05, 0:15</code>) або «Авто-монтаж»."
     )
 
 
-@router.message(Command("start"))
+@router.message(Command("start", "help"))
 async def cmd_start(message: Message) -> None:
-    has_local = bool((TELEGRAM_API_ID and TELEGRAM_API_HASH) or LOCAL_API_URL) and bool(shutil.which("telegram-bot-api"))
-    limit_note = "до <b>2 ГБ</b> (Local Bot API активний)" if has_local else "до 20 МБ"
+    session = get_session(message.from_user.id)
+    session.mode = "idle"
     await message.answer(
-        f"Привіт! Я бот для автоматичного монтажу відео зі вставками мемів (ліміт файлів: {limit_note}).\n\n"
-        "<b>1. Додай меми в базу:</b>\n"
-        "Надішли коротке смішне відео з підписом <code>/add шок</code> "
-        "(можна кілька тегів через кому: <code>/add шок, фейл</code>).\n\n"
-        "<b>2. Змонтуй відео:</b>\n"
-        "Надішли своє відео:\n"
-        "• Без підпису — обери ручний режим або один із 3 ШІ-режимів кнопками.\n"
-        "• Або одразу напиши таймкоди в підписі, наприклад:\n"
-        "<code>0:04 шок</code>\n<code>0:12 фейл</code>\n\n"
-        "<b>Команди:</b>\n"
-        "<code>/memes</code> — показати базу мемів\n"
-        "<code>/del тег</code> — видалити тег із бази",
-        parse_mode="HTML",
+        status_text(session),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_menu(session),
     )
 
 
-@router.message(Command("memes"))
-async def cmd_memes(message: Message) -> None:
-    index = load_index()
-    if not index:
-        await message.answer(
-            "База мемів поки порожня. Надішли смішне відео з підписом <code>/add шок</code>.",
-            parse_mode="HTML",
-        )
-        return
-    lines = ["<b>Збережені теги мемів:</b>"]
-    for tag, files in sorted(index.items()):
-        count = sum(1 for f in files if (MEMES_DIR / f).exists())
-        if count:
-            lines.append(f"• <code>{html.escape(tag)}</code> — {count} шт.")
-    await message.answer("\n".join(lines), parse_mode="HTML")
-
-
-@router.message(Command("del"))
-async def cmd_del(message: Message) -> None:
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer("Вкажи тег, наприклад: <code>/del шок</code>", parse_mode="HTML")
-        return
-    tag = parts[1].strip().lower()
-    index = load_index()
-    if tag not in index:
-        await message.answer(f"Тегу <code>{html.escape(tag)}</code> немає в базі.", parse_mode="HTML")
-        return
-    for fname in index.pop(tag):
-        p = MEMES_DIR / fname
-        if p.exists():
-            p.unlink()
-    save_index(index)
-    await message.answer(f"Тег <code>{html.escape(tag)}</code> видалено.", parse_mode="HTML")
-
-
-async def download_tg_video(bot: Bot, message: Message, dest: Path) -> None:
-    video = message.video or message.document
-    try:
-        await bot.download(video, destination=dest)
-    except TelegramBadRequest as e:
-        if "file is too big" in str(e).lower():
-            raise RuntimeError(
-                "Відео більше 20 МБ. Додай TELEGRAM_API_ID та TELEGRAM_API_HASH у Variables на Railway, "
-                "щоб увімкнути Local Bot API на 2 ГБ."
-            ) from e
-        raise
-
-
-@router.message(F.video | (F.document & F.document.mime_type.startswith("video/")))
-async def handle_video(message: Message, bot: Bot) -> None:
-    caption = (message.caption or "").strip()
-
-    if caption.lower().startswith("/add"):
-        tags_raw = caption[4:].strip()
-        tags = [t.strip().lower() for t in tags_raw.split(",") if t.strip()]
-        if not tags:
-            await message.answer("Вкажи хоча б один тег після команди, наприклад: <code>/add шок</code>", parse_mode="HTML")
-            return
-        fname = f"{uuid.uuid4().hex}.mp4"
-        dest = MEMES_DIR / fname
-        try:
-            await download_tg_video(bot, message, dest)
-        except Exception as e:
-            await message.answer(f"Помилка завантаження: {e}")
-            return
-
-        index = load_index()
-        for t in tags:
-            index.setdefault(t, []).append(fname)
-        save_index(index)
-        tags_fmt = ", ".join(f"<code>{html.escape(t)}</code>" for t in tags)
-        await message.answer(f"Мем збережено під тегами: {tags_fmt}", parse_mode="HTML")
-        return
-
-    user_id = message.from_user.id
-    old = USER_STATE.get(user_id)
-    if old and old.get("video_path") and Path(old["video_path"]).exists():
-        Path(old["video_path"]).unlink(missing_ok=True)
-
-    status = await message.answer("Завантажую відео...")
-    video_path = WORK_DIR / f"src_{user_id}_{uuid.uuid4().hex}.mp4"
-    try:
-        await download_tg_video(bot, message, video_path)
-    except Exception as e:
-        await status.edit_text(str(e))
-        return
-
-    USER_STATE[user_id] = {"video_path": video_path, "waiting_manual": False}
-
-    if caption:
-        cuts, missing = parse_manual_cuts(caption)
-        if cuts:
-            await execute_render(status, message, video_path, cuts, missing)
-            return
-
-    await status.edit_text("Відео отримано. Обери режим монтажу:", reply_markup=mode_keyboard())
-
-
-@router.callback_query(F.data.startswith("mode:"))
-async def handle_mode(callback: CallbackQuery) -> None:
-    user_id = callback.from_user.id
-    state = USER_STATE.get(user_id)
-    if not state or not Path(state["video_path"]).exists():
-        await callback.answer("Відео не знайдено, надішли його ще раз.", show_alert=True)
-        return
-
-    mode = callback.data.split(":", 1)[1]
+@router.callback_query(F.data == "act_main")
+async def cb_wait_main(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    session.mode = "wait_main"
+    await callback.message.answer(
+        "📹 Надішли зараз <b>основне відео</b> (до 20 МБ).",
+        parse_mode=ParseMode.HTML,
+    )
     await callback.answer()
 
-    if mode == "manual":
-        state["waiting_manual"] = True
-        await callback.message.edit_text(
-            "Напиши таймкоди та теги мемів (кожен з нового рядка), наприклад:\n"
-            "<code>0:04 шок</code>\n<code>0:12 фейл</code>\n\nПодивитися свої теги: <code>/memes</code>",
-            parse_mode="HTML",
-        )
+
+@router.callback_query(F.data == "act_meme")
+async def cb_wait_meme(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    session.mode = "wait_meme"
+    await callback.message.answer(
+        "🎭 Надішли <b>мем-кліп</b> (відео до 20 МБ). Можна надіслати кілька по черзі.",
+        parse_mode=ParseMode.HTML,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "act_clear_memes")
+async def cb_clear_memes(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    for m in list(session.memes):
+        if m.exists():
+            m.unlink(missing_ok=True)
+    session.memes.clear()
+    await callback.message.answer(
+        "🗑 Усі мем-кліпи видалено.",
+        reply_markup=build_menu(session),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "act_manual")
+async def cb_manual(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    if not session.main_video or not session.main_video.exists():
+        await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
+        return
+    valid_memes = [m for m in session.memes if m.exists()]
+    if not valid_memes:
+        await callback.answer("Спочатку додай хоча б 1 мем-кліп!", show_alert=True)
         return
 
-    status = await callback.message.edit_text("ШІ аналізує відео та підбирає моменти для мемів...")
-    try:
-        cuts, report = await ai_pick_cuts(state["video_path"], mode)
-    except Exception as e:
-        await status.edit_text(f"Не вдалося проаналізувати відео: {e}")
+    session.mode = "wait_timestamps"
+    await callback.message.answer(
+        "⏱ Напиши таймкоди, куди вставити меми (через кому або пробіл).\n"
+        "Приклад: <code>0:05, 0:18</code> або <code>5, 18</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "act_auto")
+async def cb_auto(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    if session.processing:
+        await callback.answer("Зачекай, попередній монтаж ще триває.", show_alert=True)
+        return
+    if not session.main_video or not session.main_video.exists():
+        await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
+        return
+    valid_memes = [m for m in session.memes if m.exists()]
+    if not valid_memes:
+        await callback.answer("Спочатку додай хоча б 1 мем-кліп!", show_alert=True)
         return
 
-    plan_text = "<b>План вставок від ШІ:</b>\n" + "\n".join(report) + "\n\nМонтую відео..."
-    await status.edit_text(plan_text, parse_mode="HTML")
-    await execute_render(status, callback.message, state["video_path"], cuts, [])
+    await callback.answer("Запускаю авто-монтаж...")
+    await run_render_flow(callback.message, session, valid_memes, timestamps=None)
 
 
-@router.message(F.text & ~F.text.startswith("/"))
-async def handle_manual_text(message: Message) -> None:
-    user_id = message.from_user.id
-    state = USER_STATE.get(user_id)
-    if not state or not state.get("waiting_manual"):
+@router.message(F.video | F.document)
+async def handle_video(message: Message, bot: Bot) -> None:
+    session = get_session(message.from_user.id)
+    media = message.video or message.document
+
+    if message.document and not (message.document.mime_type or "").startswith("video/"):
+        await message.answer("⚠️ Надішли саме відеофайл (MP4/MOV).")
         return
 
-    state["waiting_manual"] = False
-    cuts, missing = parse_manual_cuts(message.text or "")
-    if not cuts:
-        state["waiting_manual"] = True
-        extra = f"\nНе знайдено теги: {', '.join(html.escape(m) for m in missing)}" if missing else ""
+    file_size = media.file_size or 0
+    if file_size > MAX_STANDARD_DOWNLOAD_MB * 1024 * 1024:
         await message.answer(
-            f"Не розпізнав жодного таймкоду.{extra}\nПриклад: <code>0:05 шок</code>",
-            parse_mode="HTML",
+            f"⚠️ Файл завеликий ({file_size / 1024 / 1024:.1f} МБ). "
+            f"Через стандартний Telegram API обмеження — до {MAX_STANDARD_DOWNLOAD_MB} МБ."
         )
         return
 
-    status = await message.answer("Монтую відео за твоїми таймкодами...")
-    await execute_render(status, message, state["video_path"], cuts, missing)
+    target_mode = session.mode
+    if target_mode not in ("wait_main", "wait_meme"):
+        target_mode = (
+            "wait_main"
+            if not (session.main_video and session.main_video.exists())
+            else "wait_meme"
+        )
 
-
-async def execute_render(
-    status_msg: Message,
-    reply_target: Message,
-    video_path: Path,
-    cuts: list[tuple[float, Path]],
-    missing: list[str],
-) -> None:
-    out_path = WORK_DIR / f"out_{uuid.uuid4().hex}.mp4"
+    wait_msg = await message.answer("⏳ Завантажую відео...")
     try:
-        await render_montage(video_path, cuts, out_path)
-        note = f"\n(Пропущено відсутні теги: {', '.join(missing)})" if missing else ""
-        await status_msg.edit_text(f"Готово! Надсилаю змонтоване відео...{note}")
-        await reply_target.answer_video(FSInputFile(out_path), caption="Готовий монтаж")
-        await status_msg.delete()
-    except Exception as e:
-        await status_msg.edit_text(f"Помилка під час монтажу: {e}")
+        tg_file = await bot.get_file(media.file_id)
+        if target_mode == "wait_main":
+            dest = user_main_path(message.from_user.id)
+            await bot.download_file(tg_file.file_path, destination=dest)
+            session.main_video = dest
+            session.mode = "idle"
+            dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
+            await wait_msg.edit_text(
+                f"✅ Основне відео збережено ({dur:.1f} сек, {w}x{h}).",
+                reply_markup=build_menu(session),
+            )
+        else:
+            memes_dir = user_memes_dir(message.from_user.id)
+            meme_idx = len(list(memes_dir.glob("*.mp4"))) + 1
+            dest = memes_dir / f"meme_{meme_idx:03d}.mp4"
+            await bot.download_file(tg_file.file_path, destination=dest)
+            session.memes.append(dest)
+            dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
+            await wait_msg.edit_text(
+                f"✅ Мем #{len(session.memes)} додано ({dur:.1f} сек). Можеш скинути ще або тиснути монтаж:",
+                reply_markup=build_menu(session),
+            )
+    except Exception as exc:
+        logger.exception("Помилка завантаження відео")
+        await wait_msg.edit_text(f"❌ Не вдалося завантажити відео: {exc}")
+
+
+@router.message(F.text)
+async def handle_text(message: Message) -> None:
+    session = get_session(message.from_user.id)
+    if session.mode != "wait_timestamps":
+        await message.answer(
+            "Обери дію кнопками нижче або надішли відео:",
+            reply_markup=build_menu(session),
+        )
+        return
+
+    if session.processing:
+        await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
+        return
+
+    if not session.main_video or not session.main_video.exists():
+        session.mode = "idle"
+        await message.answer(
+            "⚠️ Основне відео не знайдено. Завантаж його ще раз.",
+            reply_markup=build_menu(session),
+        )
+        return
+
+    valid_memes = [m for m in session.memes if m.exists()]
+    if not valid_memes:
+        session.mode = "idle"
+        await message.answer("⚠️ Немає жодного мем-кліпу.", reply_markup=build_menu(session))
+        return
+
+    dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
+    ts_list = parse_timestamps(message.text or "", max_duration=dur)
+    if not ts_list:
+        await message.answer(
+            f"⚠️ Не розпізнав жодного коректного таймкоду в межах відео (0.2 – {dur - 0.3:.1f} сек).\n"
+            "Спробуй ще раз, наприклад: <code>0:04, 0:12</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    session.mode = "idle"
+    await run_render_flow(message, session, valid_memes, timestamps=ts_list)
+
+
+async def run_render_flow(
+    message: Message,
+    session: UserSession,
+    valid_memes: List[Path],
+    timestamps: Optional[List[float]],
+) -> None:
+    session.processing = True
+    progress = await message.answer("⚙️ Аналізую відео та монтую меми... Це займе 15–60 сек.")
+    out_file = DATA_DIR / f"result_{message.chat.id}_{os.getpid()}.mp4"
+
+    try:
+        dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
+        final_ts = timestamps
+        if final_ts is None:
+            final_ts = await suggest_auto_timestamps(
+                FFMPEG_PATH, session.main_video, dur, len(valid_memes)
+            )
+
+        ts_pretty = ", ".join(f"{t:.1f}с" for t in final_ts)
+        await progress.edit_text(f"🎬 Вставляю меми на таймкодах: {ts_pretty}...")
+
+        await render_meme_video(
+            FFMPEG_PATH,
+            FFPROBE_PATH,
+            session.main_video,
+            valid_memes,
+            final_ts,
+            out_file,
+        )
+
+        size_mb = out_file.stat().st_size / (1024 * 1024)
+        if size_mb > MAX_STANDARD_UPLOAD_MB:
+            await progress.edit_text(
+                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (ліміт Telegram — {MAX_STANDARD_UPLOAD_MB} МБ). "
+                "Спробуй коротше відео або менше мемів."
+            )
+            return
+
+        await progress.edit_text("📤 Надсилаю готове відео...")
+        await message.answer_video(
+            video=FSInputFile(out_file),
+            caption=f"✅ Готово! Вставки мемів: {ts_pretty}",
+            reply_markup=build_menu(session),
+        )
+        await progress.delete()
+    except Exception as exc:
+        logger.exception("Помилка монтажу")
+        await progress.edit_text(
+            f"❌ Помилка під час монтажу:\n<code>{str(exc)[:3500]}</code>",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
-        out_path.unlink(missing_ok=True)
+        session.processing = False
+        out_file.unlink(missing_ok=True)
+
+
+# ==============================================================================
+# 5. ЗАПУСК БОТА З ПЕРЕВІРКОЮ ТОКЕНА
+# ==============================================================================
 
 
 async def main() -> None:
-    logging.info("Використовується FFmpeg: %s", FFMPEG_BIN)
-    api_url = await ensure_local_bot_api()
+    global FFMPEG_PATH, FFPROBE_PATH
+    FFMPEG_PATH, FFPROBE_PATH = find_ffmpeg_binaries()
+    logger.info("Використовується FFmpeg: %s", FFMPEG_PATH)
 
-    session = None
-    if api_url:
-        logging.info("Підключення через Local Bot API: %s", api_url)
-        session = AiohttpSession(api=TelegramAPIServer.from_base(api_url, is_local=True))
-
-    bot = Bot(token=BOT_TOKEN, session=session)
+    token = get_clean_bot_token()
+    bot = Bot(token=token)
     dp = Dispatcher()
     dp.include_router(router)
-    logging.info("Бот запущено!")
+
     try:
-        while True:
-            try:
-                await dp.start_polling(bot)
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logging.warning("Помилка опитування Telegram (очікування 15 сек): %s", type(e).__name__)
-                await asyncio.sleep(15)
-    finally:
+        me = await bot.get_me()
+        logger.info("Авторизація успішна! Бот: @%s (id=%s)", me.username, me.id)
+    except (TelegramUnauthorizedError, TelegramNotFound) as exc:
+        logger.error(
+            "КРИТИЧНА ПОМИЛКА ТОКЕНА (%s): Telegram відхилив BOT_TOKEN. "
+            "Перевір змінну BOT_TOKEN у Railway -> Variables.",
+            type(exc).__name__,
+        )
         await bot.session.close()
-        if LOCAL_API_PROC and LOCAL_API_PROC.poll() is None:
-            LOCAL_API_PROC.terminate()
+        raise SystemExit(1) from exc
+
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except TelegramBadRequest as exc:
+        logger.warning("Не вдалося очистити webhook: %s", exc)
+
+    logger.info("Бот запущено! Старт polling...")
+    while True:
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+            break
+        except (TelegramUnauthorizedError, TelegramNotFound) as exc:
+            logger.error("Помилка токена під час роботи (%s). Зупинка.", type(exc).__name__)
+            break
+        except Exception as exc:
+            logger.warning("Помилка опитування Telegram (очікування 15 сек): %s", exc)
+            await asyncio.sleep(15)
+
+    await bot.session.close()
 
 
 if __name__ == "__main__":
