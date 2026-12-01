@@ -1,13 +1,16 @@
 import asyncio
+import base64
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
 import aiohttp
 import yt_dlp
@@ -37,7 +40,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("video-meme-bot")
 
-# Рекомендується задавати змінні у Railway -> Variables (BOT_TOKEN, GEMINI_API_KEY).
+# Рекомендується задавати змінні у Railway -> Variables:
+# BOT_TOKEN, GEMINI_API_KEY, YT_COOKIES (або YT_COOKIES_B64)
 DEFAULT_BOT_TOKEN = ""
 DEFAULT_GEMINI_API_KEY = ""
 
@@ -47,13 +51,32 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 MAX_STANDARD_DOWNLOAD_MB = 20
 MAX_STANDARD_UPLOAD_MB = 50
 
-# Темп TikTok/Reels перебивок: короткі динамічні вставки по 1.5–3.0 сек
-DEFAULT_MEME_CLIP_SECONDS = 2.5
+# Формат TikTok/Reels перебивок: короткі динамічні вставки по 1.5–3.0 сек
+DEFAULT_MEME_CLIP_SECONDS = 2.4
 MIN_MEME_CLIP_SECONDS = 1.5
 MAX_MEME_CLIP_SECONDS = 3.2
 MAX_AUTO_INSERTS = 10
 
 GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+
+# Різноманітний пул UA/RU мемів лише на випадок, якщо Gemini API тимчасово недоступний
+FALLBACK_MEME_POOL = [
+    "что здесь происходит мем",
+    "яка сумна новина мем",
+    "та за шо мем",
+    "а ты хорош мем",
+    "не поняв мем",
+    "тут мои полномочия все мем",
+    "кот в шоке мем",
+    "да ну нафиг мем",
+    "пацаны вообще ребята мем",
+    "ничего не понял но очень интересно мем",
+    "смешной кот орет мем",
+    "собака подозревает мем",
+    "мужик в шоке мем",
+    "потрачено мем",
+    "внезапно мем",
+]
 
 
 def clean_secret(value: Optional[str]) -> str:
@@ -79,6 +102,32 @@ def get_clean_bot_token(default_token: str = DEFAULT_BOT_TOKEN) -> str:
 def get_clean_gemini_key(default_key: str = DEFAULT_GEMINI_API_KEY) -> str:
     """Повертає очищений GEMINI_API_KEY (може бути порожнім, якщо не заданий)."""
     return clean_secret(os.getenv("GEMINI_API_KEY") or default_key)
+
+
+def prepare_yt_cookies_file(target_dir: Path) -> Optional[Path]:
+    """
+    Читає YouTube cookies із Railway Variables (YT_COOKIES або YT_COOKIES_B64)
+    та зберігає у тимчасовий файл Netscape cookies.txt для yt-dlp.
+    """
+    raw_b64 = os.getenv("YT_COOKIES_B64") or ""
+    raw_txt = os.getenv("YT_COOKIES") or ""
+
+    content = ""
+    if raw_b64.strip():
+        try:
+            content = base64.b64decode(raw_b64.strip()).decode("utf-8", errors="replace")
+        except Exception as exc:
+            logger.warning("Не вдалося декодувати YT_COOKIES_B64: %s", exc)
+    elif raw_txt.strip():
+        # Підтримуємо як звичайні переноси рядків, так і екрановані \n
+        content = raw_txt.replace("\\n", "\n").strip()
+
+    if not content or len(content) < 20:
+        return None
+
+    cookie_path = target_dir / "yt_cookies.txt"
+    cookie_path.write_text(content + "\n", encoding="utf-8")
+    return cookie_path
 
 
 def find_ffmpeg_binaries() -> Tuple[str, Optional[str]]:
@@ -116,6 +165,7 @@ class UserSession:
     mode: str = "idle"  # idle | wait_main | wait_meme | wait_timestamps
     main_video: Optional[Path] = None
     memes: List[Path] = field(default_factory=list)
+    recent_queries: List[str] = field(default_factory=list)
     processing: bool = False
 
 
@@ -193,7 +243,8 @@ def parse_gemini_meme_plan(
     raw_text: str, max_duration: float
 ) -> List[Dict[str, Any]]:
     """
-    Витягує список вставок [{timestamp, query, duration, reason}] з відповіді Gemini.
+    Витягує список вставок [{timestamp, query, duration, reason}] з відповіді Gemini
+    та гарантує, що в одному відео немає повторів однакових мемів.
     """
     cleaned = raw_text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -213,6 +264,7 @@ def parse_gemini_meme_plan(
         return []
 
     plan: List[Dict[str, Any]] = []
+    seen_queries: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -220,6 +272,10 @@ def parse_gemini_meme_plan(
         query = str(item.get("query") or "").strip()
         reason = str(item.get("reason") or "").strip()
         if not query:
+            continue
+
+        norm_q = re.sub(r"\s+", " ", query.lower())
+        if norm_q in seen_queries:
             continue
 
         try:
@@ -237,10 +293,14 @@ def parse_gemini_meme_plan(
             clip_dur = float(item.get("duration", DEFAULT_MEME_CLIP_SECONDS))
         except (TypeError, ValueError):
             clip_dur = DEFAULT_MEME_CLIP_SECONDS
-        clip_dur = max(MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(clip_dur, 1)))
+        clip_dur = max(
+            MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(clip_dur, 1))
+        )
 
         if ts < 0.5 or ts >= max_duration - 0.4:
             continue
+
+        seen_queries.add(norm_q)
         plan.append(
             {
                 "timestamp": round(ts, 2),
@@ -264,32 +324,43 @@ def parse_gemini_meme_plan(
 
 
 async def analyze_video_with_gemini(
-    api_key: str, video_path: Path, duration: float
+    api_key: str,
+    video_path: Path,
+    duration: float,
+    avoid_queries: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Завантажує відео в Gemini Files API, аналізує візуальні дії та звук,
-    і повертає щільний план TikTok-перебивок (UA/RU меми, тварини, мультфільми, фільми).
+    Завантажує відео в Gemini Files API, аналізує дії, емоції та звук,
+    і генерує свіжий, смішний план коротких TikTok-перебивок (UA/RU).
     """
     target_count = max(2, min(MAX_AUTO_INSERTS, int(duration // 7) + 1))
+
+    avoid_block = ""
+    if avoid_queries:
+        recent_str = ", ".join(f"'{q}'" for q in avoid_queries[-15:])
+        avoid_block = (
+            f"\nЗАБОРОНЕНО повторювати ці меми (вони вже були в попередніх відео): {recent_str}.\n"
+        )
+
     prompt = (
-        f"Ти — топовий TikTok/Reels відеомонтажер, який робить смішні нарізки з короткими мем-перебивками. "
+        f"Ти — креативний TikTok/Reels відеомонтажер із топовим почуттям гумору. "
         f"Тривалість відео: {duration:.1f} секунд. "
-        f"Уважно ПОДИВИСЬ на дії людей у кадрі та ПОСЛУХАЙ звук, і запропонуй {target_count} динамічних моментів "
-        f"(між 1.0с та {max(1.5, duration - 1.0):.1f}с), куди вставити повноекранну мем-перебивку на 1.5–3.0 секунди.\n\n"
-        "СТИЛЬ МОНТАЖУ (дуже важливо):\n"
-        "Роби візуальні асоціації та смішні реакції під конкретну дію в кадрі:\n"
-        "- Хтось швидко їсть -> 'свинья быстро ест мем', 'дятел быстро стучит мем', 'золотая рыбка ест мем', 'баклан глотает рыбу мем'\n"
-        "- Хтось біжить / тікає -> 'мультик бегут быстро мем', 'беги форест беги мем'\n"
-        "- Хтось втомився -> '101 далматинец я устал я хочу есть мем'\n"
-        "- Хтось дивиться хитро / голодно -> 'голлум моя прелесть мем'\n"
-        "- Хтось свариться / проганяє -> 'быстро отошел мем'\n"
-        "- Фейл / подив / сміх -> 'это фиаско братан мем', 'яка сумна новина мем', 'та за шо мем', 'а ты хорош мем', 'что происходит мем'\n\n"
+        f"Уважно ПОДИВИСЬ на кожну дію, міміку, рух людей у кадрі та ПОСЛУХАЙ звук/слова. "
+        f"Запропонуй {target_count} максимально смішних моментів "
+        f"(між 1.0с та {max(1.5, duration - 1.0):.1f}с), куди різко вставити коротку повноекранну мем-перебивку на 1.5–3.0 секунди.\n\n"
+        "ФОРМАТ І СТИЛЬ (роби як вірусні TikTok-нарізки):\n"
+        "1. Головне — ЩОБ БУЛО РЕАЛЬНО СМІШНО І В ТЕМАТИКУ КАДРУ! Не вставляй банальні шаблони, "
+        "а вигадуй влучні візуальні порівняння, кумедні сцени зі смішними тваринами, мультфільмами, "
+        "культовими фільмами, вірусними UA/RU реакціями та абсурдними вставками під конкретну дію, погляд або фразу.\n"
+        "2. Щоразу підбирай НОВІ, РІЗНІ меми — кожна вставка має бути унікальною і несподіваною.\n"
+        "3. Запит у полі query має бути коротким і зрозумілим (2–5 слів), щоб легко знаходився на Coub та YouTube.\n"
+        f"{avoid_block}\n"
         "Поверни ТІЛЬКИ валідний JSON у форматі:\n"
-        '{"inserts": [{"timestamp": 2.5, "duration": 2.2, "query": "голлум моя прелесть мем", "reason": "дивиться на їжу"}]}\n'
-        "ВИМОГИ:\n"
-        "1. Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\n"
-        "2. Поле duration — від 1.5 до 3.0 секунд (коротко і динамічно).\n"
-        "3. Уникай повторів однакових мемів в одному відео."
+        '{"inserts": [{"timestamp": 3.2, "duration": 2.2, "query": "пошуковий запит мему", "reason": "чому це смішно"}]}\n'
+        "ОБОВ'ЯЗКОВІ ПРАВИЛА:\n"
+        "- Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\n"
+        "- Поле duration — від 1.5 до 3.0 секунд.\n"
+        "- Жодних повторів однакових мемів у цьому відео."
     )
 
     timeout = aiohttp.ClientTimeout(total=180)
@@ -308,7 +379,9 @@ async def analyze_video_with_gemini(
         ) as resp:
             if resp.status >= 400:
                 err_txt = await resp.text()
-                raise RuntimeError(f"Gemini upload error ({resp.status}): {err_txt[:300]}")
+                raise RuntimeError(
+                    f"Gemini upload error ({resp.status}): {err_txt[:300]}"
+                )
             upload_data = await resp.json()
 
         file_obj = upload_data.get("file", upload_data)
@@ -345,7 +418,7 @@ async def analyze_video_with_gemini(
                     }
                 ],
                 "generationConfig": {
-                    "temperature": 0.75,
+                    "temperature": 0.9,
                     "responseMimeType": "application/json",
                 },
             }
@@ -381,14 +454,14 @@ async def analyze_video_with_gemini(
 
 
 # ==============================================================================
-# 5. АВТОПОШУК І ЗАВАНТАЖЕННЯ UA/RU МЕМІВ З YOUTUBE (yt-dlp)
+# 5. ПОТРІЙНИЙ АВТОПОШУК МЕМІВ: 1) YOUTUBE (+COOKIES), 2) COUB (БЕЗ БАНІВ), 3) СВОЯ БАЗА
 # ==============================================================================
 
 
 def pick_best_youtube_entry(
     entries: List[Dict[str, Any]], max_sec: int = 15
 ) -> Optional[Dict[str, Any]]:
-    """Обирає найкраще коротке відео з результатів пошуку YouTube."""
+    """Обирає найкраще коротке відео з результатів пошуку YouTube (з легким рандомом серед топ-3)."""
     valid = []
     for entry in entries:
         if not entry:
@@ -403,7 +476,8 @@ def pick_best_youtube_entry(
     if not valid:
         return None
     valid.sort(key=lambda x: x[0])
-    return valid[0][1]
+    top_candidates = [item[1] for item in valid[:3]]
+    return random.choice(top_candidates)
 
 
 def build_youtube_search_queries(query: str) -> List[str]:
@@ -415,17 +489,24 @@ def build_youtube_search_queries(query: str) -> List[str]:
 
 
 def _download_youtube_meme_sync(
-    query: str, out_dir: Path, idx: int, ffmpeg_path: str
+    query: str,
+    out_dir: Path,
+    idx: int,
+    ffmpeg_path: str,
+    cookies_file: Optional[Path] = None,
 ) -> Optional[Path]:
     """Синхронний пошук і завантаження короткого відео-мему зі звуком через yt-dlp."""
-    search_opts = {
+    base_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": "in_playlist",
         "noplaylist": True,
         "socket_timeout": 15,
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
     }
+    if cookies_file and cookies_file.exists():
+        base_opts["cookiefile"] = str(cookies_file)
 
+    search_opts = {**base_opts, "extract_flat": "in_playlist"}
     search_queries = build_youtube_search_queries(query)
     chosen_url: Optional[str] = None
 
@@ -446,18 +527,15 @@ def _download_youtube_meme_sync(
                     )
                     break
         except Exception as exc:
-            logger.warning("Помилка пошуку YouTube для '%s': %s", sq, exc)
+            logger.warning("YouTube search skip для '%s': %s", sq, exc)
 
     if not chosen_url:
         return None
 
     out_template = str(out_dir / f"yt_meme_{idx:02d}.%(ext)s")
     dl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-        "retries": 2,
+        **base_opts,
+        "retries": 1,
         "ffmpeg_location": ffmpeg_path,
         "format": (
             "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
@@ -473,7 +551,7 @@ def _download_youtube_meme_sync(
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             ydl.download([chosen_url])
     except Exception as exc:
-        logger.warning("Не вдалося завантажити YouTube-мем %s: %s", chosen_url, exc)
+        logger.warning("YouTube download blocked/failed (%s): %s", chosen_url, exc)
         return None
 
     candidates = sorted(out_dir.glob(f"yt_meme_{idx:02d}.*"))
@@ -481,12 +559,178 @@ def _download_youtube_meme_sync(
 
 
 async def download_youtube_meme(
+    query: str,
+    out_dir: Path,
+    idx: int,
+    ffmpeg_path: str,
+    cookies_file: Optional[Path] = None,
+) -> Optional[Path]:
+    """Асинхронна обгортка для yt-dlp."""
+    return await asyncio.to_thread(
+        _download_youtube_meme_sync, query, out_dir, idx, ffmpeg_path, cookies_file
+    )
+
+
+def extract_coub_media_urls(coub_item: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Витягує прямі посилання на відео (mp4) та аудіо (mp3) з відповіді Coub API."""
+    fv = coub_item.get("file_versions") or {}
+    html5 = fv.get("html5") or {}
+    share = fv.get("share") or {}
+
+    # 1. Найкращий варіант: готовий share.default mp4 вже зі звуком
+    if isinstance(share, dict) and share.get("default"):
+        return str(share["default"]), None
+
+    # 2. Роздільні доріжки html5 video + audio
+    video_dict = html5.get("video") or {}
+    audio_dict = html5.get("audio") or {}
+
+    video_url = None
+    for q in ("med", "high", "higher"):
+        cand = video_dict.get(q)
+        if isinstance(cand, dict) and cand.get("url"):
+            video_url = str(cand["url"])
+            break
+
+    audio_url = None
+    for q in ("high", "med"):
+        cand = audio_dict.get(q)
+        if isinstance(cand, dict) and cand.get("url"):
+            audio_url = str(cand["url"])
+            break
+
+    return video_url, audio_url
+
+
+async def download_coub_meme(
     query: str, out_dir: Path, idx: int, ffmpeg_path: str
 ) -> Optional[Path]:
-    """Асинхронна обгортка для yt-dlp, щоб не блокувати бота."""
-    return await asyncio.to_thread(
-        _download_youtube_meme_sync, query, out_dir, idx, ffmpeg_path
-    )
+    """
+    Шукає короткий відео-мем зі звуком на Coub (не блокує сервери Railway)
+    і за потреби склеює відео + звук через FFmpeg.
+    """
+    clean_q = re.sub(r"\b(мем|для монтажа)\b", "", query, flags=re.IGNORECASE).strip()
+    search_variants = [query.strip()]
+    if clean_q and clean_q.lower() != query.strip().lower():
+        search_variants.append(clean_q)
+
+    timeout = aiohttp.ClientTimeout(total=25)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; VideoMemeBot/1.0)"}
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
+        picked_urls: Tuple[Optional[str], Optional[str]] = (None, None)
+
+        for variant in search_variants:
+            url = (
+                f"https://coub.com/api/v2/search/coubs"
+                f"?q={quote_plus(variant)}&order_by=likes_count&per_page=10"
+            )
+            try:
+                async with http.get(url) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json()
+                    coubs = data.get("coubs") or []
+                    candidates = []
+                    for c in coubs:
+                        v_url, a_url = extract_coub_media_urls(c)
+                        if v_url:
+                            candidates.append((v_url, a_url))
+                    if candidates:
+                        picked_urls = random.choice(candidates[:4])
+                        break
+            except Exception as exc:
+                logger.warning("Помилка пошуку Coub для '%s': %s", variant, exc)
+
+        video_url, audio_url = picked_urls
+        if not video_url:
+            return None
+
+        vid_path = out_dir / f"coub_raw_v_{idx:02d}.mp4"
+        out_path = out_dir / f"coub_meme_{idx:02d}.mp4"
+
+        try:
+            async with http.get(video_url) as v_resp:
+                if v_resp.status != 200:
+                    return None
+                vid_path.write_bytes(await v_resp.read())
+
+            if not audio_url:
+                vid_path.rename(out_path)
+                return out_path
+
+            aud_path = out_dir / f"coub_raw_a_{idx:02d}.mp3"
+            async with http.get(audio_url) as a_resp:
+                if a_resp.status == 200:
+                    aud_path.write_bytes(await a_resp.read())
+                else:
+                    vid_path.rename(out_path)
+                    return out_path
+
+            code, _, err = await run_subprocess(
+                ffmpeg_path,
+                "-y",
+                "-i",
+                str(vid_path),
+                "-i",
+                str(aud_path),
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(out_path),
+            )
+            if code == 0 and out_path.exists():
+                return out_path
+            logger.warning("Coub merge warning: %s", err[-200:])
+            vid_path.rename(out_path)
+            return out_path
+        except Exception as exc:
+            logger.warning("Помилка завантаження Coub (%s): %s", video_url, exc)
+            return None
+
+
+async def fetch_meme_any_source(
+    query: str,
+    out_dir: Path,
+    idx: int,
+    ffmpeg_path: str,
+    cookies_file: Optional[Path],
+    local_memes: List[Path],
+) -> Tuple[Optional[Path], str]:
+    """
+    Потрійна система пошуку мему:
+    1) YouTube (через yt-dlp + YT_COOKIES, якщо додано)
+    2) Coub (автопошук зі звуком без блокувань Railway)
+    3) Локальна бібліотека мемів користувача
+    """
+    # Спосіб 1: YouTube (якщо є cookies — пробуємо його першим; без cookies — теж пробуємо 1 раз)
+    if cookies_file:
+        yt_file = await download_youtube_meme(
+            query, out_dir, idx, ffmpeg_path, cookies_file=cookies_file
+        )
+        if yt_file and yt_file.exists():
+            return yt_file, "YouTube"
+
+    # Спосіб 2: Coub (працює на Railway без блокувань)
+    coub_file = await download_coub_meme(query, out_dir, idx, ffmpeg_path)
+    if coub_file and coub_file.exists():
+        return coub_file, "Coub"
+
+    # Якщо cookies не було і Coub не знайшов — пробуємо YouTube без cookies
+    if not cookies_file:
+        yt_file = await download_youtube_meme(
+            query, out_dir, idx, ffmpeg_path, cookies_file=None
+        )
+        if yt_file and yt_file.exists():
+            return yt_file, "YouTube"
+
+    # Спосіб 3: Власна бібліотека мемів користувача
+    if local_memes:
+        return local_memes[idx % len(local_memes)], "Свій мем"
+
+    return None, "none"
 
 
 # ==============================================================================
@@ -794,7 +1038,7 @@ def build_menu(session: UserSession) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                text="🔥 TikTok AI-монтаж (UA/RU перебивки)",
+                text="🔥 TikTok AI-монтаж (Coub + YouTube + Свої)",
                 callback_data="act_ai_auto",
             )
         ],
@@ -826,15 +1070,21 @@ def status_text(session: UserSession) -> str:
     )
     memes_count = len([m for m in session.memes if m.exists()])
     ai_ok = "✅ підключено" if get_clean_gemini_key() else "⚠️ додай GEMINI_API_KEY"
+    yt_cookies_ok = (
+        "✅ додано"
+        if (os.getenv("YT_COOKIES") or os.getenv("YT_COOKIES_B64"))
+        else "⬜ не задано (працює Coub)"
+    )
     return (
-        "🎬 <b>Video Meme Bot (TikTok стиль)</b> готовий!\n\n"
+        "🎬 <b>Video Meme Bot (3 джерела мемів)</b> готовий!\n\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
+        f"• YouTube Cookies: <b>{yt_cookies_ok}</b>\n"
         f"• Своїх мемів у бібліотеці: <b>{memes_count}</b>\n\n"
-        "<b>Як зробити монтаж у стилі TikTok-перебивок:</b>\n"
-        "1. Натисни «Завантажити основне відео» і скинь ролик (до 20 МБ).\n"
-        "2. Натисни <b>«🔥 TikTok AI-монтаж (UA/RU перебивки)»</b> — бот сам подивиться дії в кадрі, "
-        "підбере смішні візуальні меми (тварини, мультики, фільми, реакції) по 1.5–3 сек і змонтує готове відео!"
+        "<b>Як працює авто-монтаж:</b>\n"
+        "1. Завантаж основне відео (до 20 МБ).\n"
+        "2. Тисни <b>«🔥 TikTok AI-монтаж»</b> — бот сам знайде UA/RU меми зі звуком через <b>Coub</b>, "
+        "<b>YouTube</b> (якщо додано cookies) або підхопить із твоєї бібліотеки!"
     )
 
 
@@ -919,7 +1169,7 @@ async def cb_ai_auto(callback: CallbackQuery) -> None:
         return
 
     await callback.answer("Запускаю TikTok AI-монтаж...")
-    await run_ai_youtube_flow(callback.message, session)
+    await run_ai_auto_flow(callback.message, session)
 
 
 @router.message(F.video | F.document)
@@ -954,7 +1204,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
             dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
             await wait_msg.edit_text(
                 f"✅ Основне відео збережено ({dur:.1f} сек, {w}x{h}).\n"
-                "Тисни <b>«🔥 TikTok AI-монтаж (UA/RU перебивки)»</b>!",
+                "Тисни <b>«🔥 TikTok AI-монтаж (Coub + YouTube + Свої)»</b>!",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_menu(session),
             )
@@ -1020,10 +1270,10 @@ async def handle_text(message: Message) -> None:
     await run_manual_render(message, session, inserts)
 
 
-async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
+async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
     session.processing = True
     progress = await message.answer(
-        "🧠 1/3: Gemini дивиться твоє відео та підбирає динамічні TikTok-перебивки..."
+        "🧠 1/3: Gemini дивиться твоє відео та придумує нові смішні перебивки..."
     )
     out_file = DATA_DIR / f"ai_result_{message.chat.id}_{os.getpid()}.mp4"
 
@@ -1034,7 +1284,12 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
 
         if gemini_key:
             try:
-                plan = await analyze_video_with_gemini(gemini_key, session.main_video, dur)
+                plan = await analyze_video_with_gemini(
+                    gemini_key,
+                    session.main_video,
+                    dur,
+                    avoid_queries=session.recent_queries,
+                )
             except Exception as exc:
                 logger.warning("Gemini fallback: %s", exc)
 
@@ -1042,17 +1297,16 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
             fallback_ts = await suggest_fallback_timestamps(
                 FFMPEG_PATH, session.main_video, dur, count=5
             )
-            default_queries = [
-                "голлум моя прелесть мем",
-                "это фиаско братан мем",
-                "яка сумна новина мем",
-                "а ты хорош мем",
-                "что происходит мем",
-            ]
+            fresh_pool = [
+                q for q in FALLBACK_MEME_POOL if q not in session.recent_queries[-10:]
+            ] or list(FALLBACK_MEME_POOL)
+            chosen_queries = random.sample(
+                fresh_pool, k=min(len(fallback_ts), len(fresh_pool))
+            )
             plan = [
                 {
                     "timestamp": ts,
-                    "query": default_queries[i % len(default_queries)],
+                    "query": chosen_queries[i % len(chosen_queries)],
                     "duration": DEFAULT_MEME_CLIP_SECONDS,
                     "reason": "авто-підбір",
                 }
@@ -1064,36 +1318,47 @@ async def run_ai_youtube_flow(message: Message, session: UserSession) -> None:
             for p in plan
         )
         await progress.edit_text(
-            f"🔎 2/3: Шукаю та качаю перебивки з YouTube:\n{plan_lines}",
+            f"🔎 2/3: Шукаю та качаю меми (Coub / YouTube / Своя база):\n{plan_lines}",
             parse_mode=ParseMode.HTML,
         )
 
-        with tempfile.TemporaryDirectory(prefix="yt_memes_") as yt_tmp:
-            yt_dir = Path(yt_tmp)
+        with tempfile.TemporaryDirectory(prefix="memes_dl_") as dl_tmp:
+            dl_dir = Path(dl_tmp)
+            cookies_file = prepare_yt_cookies_file(dl_dir)
             inserts: List[Tuple[float, Path, float]] = []
             used_queries: List[str] = []
             local_memes = [m for m in session.memes if m.exists()]
 
             for idx, item in enumerate(plan):
-                meme_file = await download_youtube_meme(
-                    item["query"], yt_dir, idx, FFMPEG_PATH
+                meme_file, source_name = await fetch_meme_any_source(
+                    item["query"],
+                    dl_dir,
+                    idx,
+                    FFMPEG_PATH,
+                    cookies_file,
+                    local_memes,
                 )
-                if not meme_file and local_memes:
-                    meme_file = local_memes[idx % len(local_memes)]
                 if meme_file and meme_file.exists():
                     inserts.append((item["timestamp"], meme_file, item["duration"]))
-                    used_queries.append(f"{item['timestamp']:.1f}с — {item['query']}")
+                    used_queries.append(
+                        f"{item['timestamp']:.1f}с — {item['query']} [{source_name}]"
+                    )
+                    session.recent_queries.append(item["query"])
+
+            session.recent_queries = session.recent_queries[-30:]
 
             if not inserts:
                 await progress.edit_text(
-                    "⚠️ YouTube тимчасово заблокував автозавантаження з цього сервера, "
+                    "⚠️ Не вдалося завантажити жодного мему з Coub/YouTube, "
                     "а своїх мемів у бібліотеці немає.\n"
-                    "Натисни «🎭 Додати свій мем», скинь 1–2 меми, і бот вставить їх сам!",
+                    "Додай 2–3 меми через «🎭 Додати свій мем» або додай YT_COOKIES у Railway.",
                     reply_markup=build_menu(session),
                 )
                 return
 
-            await progress.edit_text("🎬 3/3: Монтую TikTok-нарізку та підганяю формат і звук...")
+            await progress.edit_text(
+                "🎬 3/3: Монтую TikTok-нарізку та підганяю формат і звук..."
+            )
             await render_meme_video(
                 FFMPEG_PATH,
                 FFPROBE_PATH,
@@ -1188,6 +1453,11 @@ async def main() -> None:
         logger.info("GEMINI_API_KEY знайдено — TikTok AI-монтаж активний.")
     else:
         logger.warning("GEMINI_API_KEY не задано — працюватиме резервний авто-підбір.")
+
+    if os.getenv("YT_COOKIES") or os.getenv("YT_COOKIES_B64"):
+        logger.info("YouTube cookies знайдено — пріоритет YouTube + резерв Coub.")
+    else:
+        logger.info("YouTube cookies не задано — пріоритет Coub + резерв YouTube/свої меми.")
 
     token = get_clean_bot_token()
     bot = Bot(token=token)
