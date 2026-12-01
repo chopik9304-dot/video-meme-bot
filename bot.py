@@ -31,8 +31,7 @@ from google.genai import types
 
 load_dotenv()
 
-DEFAULT_BOT_TOKEN = "9107984903: AAGwOaGt5J5GH8MjT30PZ
-hEaTØF6Ksgs9k4"
+DEFAULT_BOT_TOKEN = "9107984903:AAGwOaGt5J5GH8MjT30PZhEaTØF6Ksgs9k4"
 BOT_TOKEN = (DEFAULT_BOT_TOKEN or os.getenv("BOT_TOKEN") or "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
