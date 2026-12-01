@@ -573,6 +573,7 @@ async def extract_meme_clips_from_pack_video(
             has_audio=has_audio,
             start=seg["start"],
             duration=seg["duration"],
+            blur_bg=True,
         )
         if out_meme.exists() and out_meme.stat().st_size > 0:
             added_files.append(out_meme)
@@ -939,23 +940,23 @@ async def analyze_video_with_gemini(
         f"Ти — професійний TikTok/Reels відеомонтажер із бездоганним смаком і почуттям контексту. "
         f"Тривалість відео: {duration:.1f} секунд. "
         f"КРОК 1 (АНАЛІЗ НАСТРОЮ ТА АТМОСФЕРИ): спочатку визнач жанр і настрій ролика "
-        f"(сімейне свято / день народження / діти / подарунки / гумор / фейл / тренування / авто / побутовий влог).\\n"
+        f"(сімейне свято / день народження / діти / подарунки / гумор / фейл / тренування / авто / побутовий влог).\n"
         f"КРОК 2 (ТОЧКОВІ РЕАКЦІЇ): уважно ПОДИВИСЬ на кожну дію, міміку, емоції людей у кадрі та ПОСЛУХАЙ звук/слова. "
         f"Запропонуй {target_count} найбільш влучних моментів "
-        f"(між 1.2с та {max(1.8, duration - 1.2):.1f}с), куди органічно вставити коротку мем-реакцію на 1.5–2.8 секунди.\\n\\n"
-        "СУВОРІ ПРАВИЛА ПІДБОРУ:\\n"
+        f"(між 1.2с та {max(1.8, duration - 1.2):.1f}с), куди органічно вставити коротку мем-реакцію на 1.5–2.8 секунди.\n\n"
+        "СУВОРІ ПРАВИЛА ПІДБОРУ:\n"
         "1. ВІДПОВІДНІСТЬ НАСТРОЮ: якщо в кадрі діти, сім'я, квіти, кульки, привітання або теплий момент — "
         "підбирай ВИКЛЮЧНО добрі, милі, святкові, зворушливі або легкі кумедні реакції (милі котики/собачки, захват, вау-реакція, оплески, радість). "
-        "СУВОРО ЗАБОРОНЕНО для сімейних/дитячих відео пропонувати треш, агресію, чорний гумор, 'потрачено', крики чи похмурі сцени!\\n"
+        "СУВОРО ЗАБОРОНЕНО для сімейних/дитячих відео пропонувати треш, агресію, чорний гумор, 'потрачено', крики чи похмурі сцени!\n"
         "2. КОНКРЕТНІСТЬ ПОШУКУ: запит у полі query має точно описувати візуальну реакцію (2–4 слова + 'мем' або 'реакция'), "
-        "щоб у пошуку випадав саме чистий реакційний кліп, а не випадковий наріз.\\n"
-        "3. МЕНШЕ СМІТТЯ — КРАЩЕ ВЛУЧАННЯ: краще 3–5 ідеально доречних вставок у ключові емоційні піки, ніж багато випадкових.\\n"
-        f"{learned_block}{avoid_block}\\n"
-        "Поверни ТІЛЬКИ валідний JSON у форматі:\\n"
-        f'{{"mood": "коротко настрій відео", "inserts": [{{"timestamp": 3.2, "duration": {min(2.6, learned_dur):.1f}, "query": "точний запит реакції", "reason": "чому це пасує до моменту"}}]}}\\n'
-        "ОБОВ'ЯЗКОВІ ПРАВИЛА:\\n"
-        "- Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\\n"
-        "- Поле duration — від 1.5 до 2.8 секунд.\\n"
+        "щоб у пошуку випадав саме чистий реакційний кліп, а не випадковий наріз.\n"
+        "3. МЕНШЕ СМІТТЯ — КРАЩЕ ВЛУЧАННЯ: краще 3–5 ідеально доречних вставок у ключові емоційні піки, ніж багато випадкових.\n"
+        f"{learned_block}{avoid_block}\n"
+        "Поверни ТІЛЬКИ валідний JSON у форматі:\n"
+        f'{{"mood": "коротко настрій відео", "inserts": [{{"timestamp": 3.2, "duration": {min(2.6, learned_dur):.1f}, "query": "точний запит реакції", "reason": "чому це пасує до моменту"}}]}}\n'
+        "ОБОВ'ЯЗКОВІ ПРАВИЛА:\n"
+        "- Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\n"
+        "- Поле duration — від 1.5 до 2.8 секунд.\n"
         "- Жодних повторів однакових мемів у цьому відео."
     )
 
@@ -1319,7 +1320,7 @@ async def fetch_meme_any_source(
 
 
 # ==============================================================================
-# 8. РОБОТА З FFmpeg (ПОВНОЕКРАННІ TIKTOK-ПЕРЕБИВКИ БЕЗ ЧОРНИХ РАМОК + СКЛЕЮВАННЯ)
+# 8. РОБОТА З FFmpeg (РОЗМИТИЙ ФОН ДЛЯ МЕМІВ БЕЗ ОБРІЗАННЯ КРАЇВ + СКЛЕЮВАННЯ)
 # ==============================================================================
 
 
@@ -1400,14 +1401,8 @@ async def normalize_segment(
     has_audio: bool,
     start: Optional[float] = None,
     duration: Optional[float] = None,
+    blur_bg: bool = False,
 ) -> None:
-    # Заповнюємо весь екран без чорних полів зверху/знизу (акуратний кроп по центру)
-    vf = (
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},"
-        "fps=30,format=yuv420p"
-    )
-
     cmd = [ffmpeg_path, "-y"]
     if start is not None:
         cmd += ["-ss", f"{start:.3f}"]
@@ -1418,9 +1413,32 @@ async def normalize_segment(
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
 
+    if blur_bg:
+        # Стиль TikTok/Reels: мем повністю поміщається в кадр без обрізання, а поля заповнені розмитим фоном
+        filter_complex = (
+            "[0:v]split=2[bg][fg];"
+            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},boxblur=15:2[bg_blur];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg_fit];"
+            "[bg_blur][fg_fit]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[vout]"
+        )
+        cmd += ["-filter_complex", filter_complex, "-map", "[vout]"]
+        if has_audio:
+            cmd += ["-map", "0:a:0"]
+        else:
+            cmd += ["-map", "1:a:0", "-shortest"]
+    else:
+        # Основне відео зберігає повний кадр без зайвого розмиття й обрізання
+        vf = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+            "fps=30,format=yuv420p"
+        )
+        cmd += ["-vf", vf]
+        if not has_audio:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+
     cmd += [
-        "-vf",
-        vf,
         "-c:v",
         "libx264",
         "-preset",
@@ -1431,28 +1449,18 @@ async def normalize_segment(
         "2",
         "-pix_fmt",
         "yuv420p",
+        "-c:a",
+        "aac",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(dst),
     ]
-
-    if has_audio:
-        cmd += ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"]
-    else:
-        cmd += [
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-shortest",
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-b:a",
-            "128k",
-        ]
-
-    cmd += ["-movflags", "+faststart", str(dst)]
 
     code, _, err = await run_subprocess(*cmd)
     if code != 0:
@@ -1535,6 +1543,7 @@ async def render_meme_video(
                     main_has_audio,
                     start=cursor,
                     duration=part_dur,
+                    blur_bg=False,
                 )
                 segments.append(seg_path)
                 seg_idx += 1
@@ -1553,6 +1562,7 @@ async def render_meme_video(
                 meme_has_audio,
                 start=0.0,
                 duration=clip_dur,
+                blur_bg=True,
             )
             segments.append(meme_seg)
             seg_idx += 1
@@ -1570,6 +1580,7 @@ async def render_meme_video(
                 main_has_audio,
                 start=cursor,
                 duration=tail_dur,
+                blur_bg=False,
             )
             segments.append(tail_path)
 
@@ -1666,14 +1677,14 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot (Контекстний AI + Самонавчання)</b> готовий!\n\n"
+        "🎬 <b>Video Meme Bot (Контекстний AI + Blur-фон)</b> готовий!\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
         f"• Вивчено прикладів/добірок: <b>{learned_cnt}</b> (вставки ~<b>{avg_dur:.1f}с</b>)\n"
         f"• Мемів у своїй бібліотеці: <b>{memes_count}</b>\n\n"
         "<b>Як працювати:</b>\n"
-        f"• Завантажуй відеофайли розміром до <b>{max_dl} МБ</b>. Якщо в бібліотеці є твої меми, бот використає насамперед їх."
+        f"• Завантажуй відеофайли розміром до <b>{max_dl} МБ</b>. Меми тепер повністю поміщаються в кадр із розмитим фоном."
     )
 
 
@@ -2091,7 +2102,7 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
                 return
 
             await progress.edit_text(
-                "🎬 3/3: Монтую нарізку на повний екран без чорних рамок..."
+                "🎬 3/3: Монтую нарізку (повний кадр + розмитий фон для мемів)..."
             )
             await render_meme_video(
                 FFMPEG_PATH,
