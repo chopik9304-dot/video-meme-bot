@@ -77,17 +77,17 @@ DISCOVERED_GEMINI_MODELS: List[str] = []
 
 # Популярні, реально існуючі на YouTube мем-вставки зі звуком (резерв)
 FALLBACK_MEME_POOL = [
+    "Джон Траволта в растерянности мем",
+    "Ди Каприо с бокалом мем",
+    "Шрек удивленный мем",
     "кот в шоке мем",
-    "что происходит мем",
-    "о май гад мем",
-    "вкуснотища мем",
-    "аплодисменты мем",
-    "вау реакция мем",
+    "аплодисменты из фильма мем",
+    "подозрительный взгляд мем",
     "это фиаско братан мем",
-    "кайф мем",
-    "крик сурка мем",
-    "удивленный кот мем",
-    "смешной смех мем",
+    "ну да ну да мем",
+    "грустный сидит ждет мем",
+    "что происходит мем из фильма",
+    "вкуснотища мем",
     "неловкая пауза сверчки мем",
 ]
 
@@ -321,6 +321,9 @@ class UserSession:
     last_plan: List[Dict[str, Any]] = field(default_factory=list)
     last_mood: str = ""
     feedback_history: List[str] = field(default_factory=list)
+    interactive_events: List[Dict[str, Any]] = field(default_factory=list)
+    interactive_idx: int = 0
+    interactive_choices: List[Dict[str, Any]] = field(default_factory=list)
     processing: bool = False
 
 
@@ -630,6 +633,81 @@ def parse_gemini_meme_plan(
     return mood, filtered[:MAX_AUTO_INSERTS]
 
 
+def parse_interactive_events(
+    raw_text: str, max_duration: float, default_clip_sec: float = DEFAULT_MEME_CLIP_SECONDS
+) -> Tuple[str, List[Dict[str, Any]]]:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.DOTALL)
+    if not match:
+        return "", []
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return "", []
+
+    mood = str(data.get("mood") or "").strip() if isinstance(data, dict) else ""
+    items = data.get("events", []) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return mood, []
+
+    events: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_ts = item.get("timestamp")
+        try:
+            if isinstance(raw_ts, str) and ":" in raw_ts:
+                parsed = parse_timestamps(raw_ts, max_duration=max_duration)
+                if not parsed:
+                    continue
+                ts = parsed[0]
+            else:
+                ts = float(raw_ts)
+        except (TypeError, ValueError):
+            continue
+
+        if ts < 0.8 or ts >= max_duration - 0.6:
+            continue
+
+        try:
+            clip_dur = float(item.get("duration", default_clip_sec))
+        except (TypeError, ValueError):
+            clip_dur = default_clip_sec
+        clip_dur = max(MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(clip_dur, 1)))
+
+        event_desc = str(item.get("event") or item.get("reason") or "Цікавий момент у кадрі").strip()
+        rec = str(item.get("recommendation") or "Влучна реакція під цей момент").strip()
+        raw_opts = item.get("options") or []
+        opts: List[str] = []
+        for o in raw_opts:
+            os_clean = str(o or "").strip()
+            if os_clean and os_clean.lower() not in {x.lower() for x in opts}:
+                opts.append(os_clean)
+        while len(opts) < 3:
+            cand = random.choice(FALLBACK_MEME_POOL)
+            if cand.lower() not in {x.lower() for x in opts}:
+                opts.append(cand)
+
+        events.append(
+            {
+                "timestamp": round(ts, 2),
+                "duration": clip_dur,
+                "event": event_desc,
+                "recommendation": rec,
+                "options": opts[:3],
+            }
+        )
+
+    events.sort(key=lambda x: x["timestamp"])
+    filtered: List[Dict[str, Any]] = []
+    for ev in events:
+        if not filtered or (ev["timestamp"] - filtered[-1]["timestamp"]) >= 2.5:
+            filtered.append(ev)
+    return mood, filtered[:MAX_AUTO_INSERTS]
+
+
 def parse_meme_segments_from_gemini(
     raw_text: str, max_duration: float
 ) -> List[Dict[str, Any]]:
@@ -936,7 +1014,10 @@ async def analyze_video_with_gemini(
         "(наприклад: людина швидко їсть -> 'кот быстро ест мем' або 'вкуснотища мем'; здивування/погляд -> 'кот в шоке мем' або 'подозрительный взгляд мем'; "
         "незграбний рух/фейл -> 'это фиаско братан мем'; радість/танець -> 'радостный кот танцует мем'; схвалення/круто -> 'аплодисменты мем' або 'кайф мем').\n"
         "2. ТОЧНИЙ ТАЙМІНГ: став timestamp одразу ПІСЛЯ завершення ключового руху чи фрази (щоб мем виглядав як логічний панчлайн, а не перебивав дію на півслові).\n"
-        "3. РЕАЛЬНИЙ ЗАПИТ ДЛЯ YOUTUBE: поле query — коротка популярна назва відомого мему зі звуком (2–4 слова + 'мем'), ТІЛЬКИ українською або російською.\n"
+        "3. ТІЛЬКИ КАДРИ З ФІЛЬМІВ І МЕМ-НАРІЗКИ ДЛЯ МОНТАЖУ: поле query має бути назвою відомої короткої вставки для монтажу зі звуком "
+        "(кадри з фільмів, реакції акторів, культові меми: наприклад 'Джон Траволта в растерянности мем', 'Ди Каприо с бокалом мем', "
+        "'Шрек удивленный мем', 'грустный сидит ждет мем', 'ну да ну да мем', 'кот в шоке мем', 'аплодисменты из фильма мем'), "
+        "2–5 слів, ТІЛЬКИ українською або російською.\n"
         "4. ДОРЕЧНІСТЬ: жодного рандому! Якщо в кадрі сім'я чи діти — тільки добрий гумор без трешу і матюків.\n\n"
         "Поверни ТІЛЬКИ JSON:\n"
         f'{{"mood": "коротко про що відео", "inserts": [{{"timestamp": 12.5, "duration": {min(2.4, learned_dur):.1f}, "query": "відомий мем під цей рух", "reason": "який саме рух/дія відбувається на цій секунді"}}]}}'
@@ -968,6 +1049,74 @@ async def analyze_video_with_gemini(
                 if not plan:
                     raise RuntimeError("Gemini повернув порожній план вставок.")
                 return mood, plan
+            finally:
+                await _delete_gemini_file(http, api_key, file_name)
+
+
+async def analyze_video_interactive_with_gemini(
+    api_key: str,
+    video_path: Path,
+    duration: float,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    Аналізує відео та для кожної ключової події/руху пропонує 3 варіанти
+    кадрів із фільмів / мем-вставок для монтажу, щоб користувач міг сам обрати.
+    """
+    style = load_learned_style()
+    learned_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
+    if duration <= 25:
+        target_count = 3
+    elif duration <= 65:
+        target_count = 5
+    else:
+        target_count = 6
+
+    prompt = (
+        f"Ти — режисер монтажу TikTok/Reels, який допомагає користувачу змонтувати відео тривалістю {duration:.1f} секунд.\n"
+        f"Уважно ПОДИВИСЬ на конкретні РУХИ, ЖЕСТИ, МІМІКУ, ДІЇ людей у кадрі та ПОСЛУХАЙ звук.\n"
+        f"Знайди {target_count} найкращих моментів (між 1.8с та {max(3.0, duration - 1.8):.1f}с) для мем-вставок.\n"
+        f"Для КОЖНОГО моменту:\n"
+        f"- коротко опиши, що відбувається в кадрі (поле event);\n"
+        f"- дай коротку пораду, яка емоція/жарт сюди зайде (поле recommendation);\n"
+        f"- запропонуй РІВНО 3 РІЗНИХ варіанти коротких вставок для монтажу зі звуком (поле options): "
+        f"культові кадри з фільмів/серіалів, реакції акторів або популярні меми (наприклад: 'Джон Траволта в растерянности мем', "
+        f"'Ди Каприо с бокалом мем', 'грустный сидит ждет мем', 'ну да ну да мем', 'кот в шоке мем', 'аплодисменты из фильма мем', 'Шрек удивленный мем').\n\n"
+        "ПРАВИЛА:\n"
+        "1. Тільки реальні короткі вставки для монтажу зі звуком (2–5 слів + 'мем'), ТІЛЬКИ українською або російською.\n"
+        "2. Таймінг (timestamp) — одразу ПІСЛЯ ключового руху/жесту, щоб вставка була логічним панчлайном.\n"
+        "3. Усі 3 варіанти в options мають бути різними за подачею (наприклад: кадр із фільму, смішна тварина/мульт, звукова реакція).\n\n"
+        "Поверни ТІЛЬКИ JSON:\n"
+        f'{{"mood": "коротко про що відео", "events": [{{"timestamp": 8.5, "duration": {min(2.4, learned_dur):.1f}, '
+        '"event": "що саме робить людина в цей момент", "recommendation": "чому сюди пасує вставка", '
+        '"options": ["варіант 1 мем", "варіант 2 мем", "варіант 3 мем"]}}]}}'
+    )
+
+    timeout = aiohttp.ClientTimeout(total=210)
+    with tempfile.TemporaryDirectory(prefix="gem_int_") as tmp:
+        clip_for_ai = await _prepare_gemini_analysis_clip(
+            FFMPEG_PATH, video_path, duration, Path(tmp)
+        )
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            file_name: Optional[str] = None
+            try:
+                file_name, file_uri = await _upload_and_wait_gemini_file(
+                    http, api_key, clip_for_ai
+                )
+                text = await _call_gemini_json(
+                    http,
+                    api_key,
+                    [
+                        {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
+                        {"text": prompt},
+                    ],
+                    temperature=0.65,
+                )
+                mood, events = parse_interactive_events(
+                    text, max_duration=duration, default_clip_sec=learned_dur
+                )
+                if not events:
+                    raise RuntimeError("Gemini повернув порожній список подій.")
+                return mood, events
             finally:
                 await _delete_gemini_file(http, api_key, file_name)
 
@@ -1916,8 +2065,14 @@ def build_menu(session: UserSession) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                text="🔥 TikTok AI-монтаж (YouTube зі звуком)",
+                text="🔥 Авто AI-монтаж (сам підбере)",
                 callback_data="act_ai_auto",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🎛 Спільний монтаж (поради + вибір мемів)",
+                callback_data="act_interactive",
             )
         ],
     ]
@@ -1942,9 +2097,13 @@ def build_menu(session: UserSession) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text=f"🎭 Додати свій мем (зараз: {memes_count})",
+                    text=f"🎭 Додати свій мем ({memes_count})",
                     callback_data="act_meme",
-                )
+                ),
+                InlineKeyboardButton(
+                    text=f"👀 Мої меми ({memes_count})",
+                    callback_data="act_view_memes:0",
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -1981,7 +2140,7 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot v10 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
+        "🎬 <b>Video Meme Bot v12 (Авто + Спільний монтаж + Вибір мемів)</b>\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
@@ -2054,6 +2213,94 @@ async def cb_wait_meme(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("act_view_memes:"))
+async def cb_view_memes(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    memes_dir = user_memes_dir(user_id)
+    session.memes = sorted(memes_dir.glob("*.mp4"))
+
+    if not session.memes:
+        await callback.answer("У твоїй бібліотеці поки немає нарізаних чи доданих мемів.", show_alert=True)
+        return
+
+    try:
+        offset = int((callback.data or "act_view_memes:0").split(":")[1])
+    except (IndexError, ValueError):
+        offset = 0
+
+    page_size = 5
+    total = len(session.memes)
+    chunk = session.memes[offset : offset + page_size]
+    if not chunk:
+        await callback.answer("Більше мемів немає.", show_alert=True)
+        return
+
+    await callback.answer(f"Надсилаю меми {offset + 1}–{offset + len(chunk)} із {total}...")
+
+    for idx, meme_path in enumerate(chunk, start=offset + 1):
+        try:
+            dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, meme_path)
+            del_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"🗑 Видалити мем #{idx}",
+                            callback_data=f"del_meme:{meme_path.name}",
+                        )
+                    ]
+                ]
+            )
+            await callback.message.answer_video(
+                video=FSInputFile(meme_path),
+                caption=f"🎭 <b>Мем #{idx} із {total}</b> ({dur:.1f}с) — <code>{meme_path.name}</code>",
+                parse_mode=ParseMode.HTML,
+                width=w,
+                height=h,
+                duration=int(round(dur)),
+                supports_streaming=True,
+                reply_markup=del_kb,
+            )
+        except Exception as exc:
+            logger.warning("Не вдалося надіслати мем %s: %s", meme_path.name, exc)
+
+    nav_buttons = []
+    if offset + page_size < total:
+        nav_buttons.append(
+            InlineKeyboardButton(
+                text=f"➡️ Наступні ({offset + page_size + 1}–{min(total, offset + page_size * 2)})",
+                callback_data=f"act_view_memes:{offset + page_size}",
+            )
+        )
+    if nav_buttons:
+        await callback.message.answer(
+            f"Показано {offset + len(chunk)} із {total} мемів:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[nav_buttons]),
+        )
+
+
+@router.callback_query(F.data.startswith("del_meme:"))
+async def cb_delete_single_meme(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    filename = (callback.data or "").split(":", 1)[1]
+    target = user_memes_dir(user_id) / Path(filename).name
+
+    if target.exists():
+        target.unlink(missing_ok=True)
+    session.memes = sorted(user_memes_dir(user_id).glob("*.mp4"))
+
+    await callback.answer("🗑 Мем видалено!")
+    try:
+        await callback.message.edit_caption(
+            caption=f"🗑 Видалено (залишилось мемів у бібліотеці: <b>{len(session.memes)}</b>)",
+            parse_mode=ParseMode.HTML,
+            reply_markup=None,
+        )
+    except Exception:
+        pass
+
+
 @router.callback_query(F.data == "act_clear_memes")
 async def cb_clear_memes(callback: CallbackQuery) -> None:
     session = get_session(callback.from_user.id)
@@ -2091,13 +2338,417 @@ async def cb_manual(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(F.data == "act_ai_auto")
-async def cb_ai_auto(callback: CallbackQuery) -> None:
-    session = get_session(callback.from_user.id)
+async def send_interactive_step(message: Message, session: UserSession) -> None:
+    """Показує користувачу поточну подію відео та 3 рекомендовані меми на вибір."""
+    events = session.interactive_events
+    idx = session.interactive_idx
+
+    if idx >= len(events):
+        if not session.interactive_choices:
+            await message.answer(
+                "⚠️ Ти пропустив усі події. Натисни «🎛 Спільний монтаж» ще раз або «🔥 Авто AI-монтаж».",
+                reply_markup=build_menu(session),
+            )
+            return
+        summary_lines = "\n".join(
+            f"{i + 1}. <b>{format_mmss(c['timestamp'])}</b> ({c['duration']:.1f}с) — <i>{c['query']}</i>"
+            for i, c in enumerate(session.interactive_choices)
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"🎬 Змонтувати відео ({len(session.interactive_choices)} вставок)", callback_data="pick_finish")],
+                [InlineKeyboardButton(text="🔄 Почати вибір заново", callback_data="act_interactive")],
+            ]
+        )
+        await message.answer(
+            f"✅ <b>План монтажу зібрано!</b>\n\n{summary_lines}\n\nТисни кнопку нижче, щоб змонтувати:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    ev = events[idx]
+    opts = ev["options"]
+    local_count = len([m for m in session.memes if m.exists()])
+
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text=f"1️⃣ {opts[0][:48]}", callback_data=f"pick_opt:{idx}:0")],
+        [InlineKeyboardButton(text=f"2️⃣ {opts[1][:48]}", callback_data=f"pick_opt:{idx}:1")],
+        [InlineKeyboardButton(text=f"3️⃣ {opts[2][:48]}", callback_data=f"pick_opt:{idx}:2")],
+    ]
+    action_row = [
+        InlineKeyboardButton(text="✏️ Свій мем", callback_data=f"pick_custom:{idx}"),
+        InlineKeyboardButton(text="⏭ Пропустити", callback_data=f"pick_skip:{idx}"),
+    ]
+    rows.append(action_row)
+    if local_count > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🎭 Обрати зі своєї бібліотеки ({local_count})",
+                    callback_data=f"pick_local_menu:{idx}",
+                )
+            ]
+        )
+    if session.interactive_choices:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🎬 Змонтувати вже обрані ({len(session.interactive_choices)})",
+                    callback_data="pick_finish",
+                )
+            ]
+        )
+
+    await message.answer(
+        f"🎛 <b>Подія {idx + 1} із {len(events)}</b> • ⏱ <b>{format_mmss(ev['timestamp'])}</b> ({ev['duration']:.1f}с)\n"
+        f"👁 <b>У кадрі:</b> {ev['event']}\n"
+        f"💡 <b>Порада AI:</b> {ev['recommendation']}\n\n"
+        "Обери мем-вставку для цього моменту:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data == "act_interactive")
+async def cb_interactive_start(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
     if session.processing:
         await callback.answer("Зачекай, попередній монтаж ще триває.", show_alert=True)
         return
-    if not session.main_video or not session.main_video.exists():
+    has_vid = await ensure_main_video_ready(bot, callback.message, session, user_id)
+    if not has_vid:
+        await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
+        return
+
+    await callback.answer("Аналізую відео і готую варіанти мемів...")
+    session.processing = True
+    progress = await callback.message.answer(
+        "🧠 Дивлюсь твоє відео, шукаю ключові рухи та готую по 3 варіанти мемів на кожну подію..."
+    )
+    try:
+        dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
+        gemini_key = get_clean_gemini_key()
+        mood = ""
+        events: List[Dict[str, Any]] = []
+        err_note = ""
+
+        if gemini_key:
+            try:
+                mood, events = await analyze_video_interactive_with_gemini(
+                    gemini_key, session.main_video, dur
+                )
+            except Exception as exc:
+                err_note = f"⚠️ Gemini: {str(exc)[:140]}\n"
+                logger.warning("Interactive Gemini fallback: %s", exc)
+
+        if not events:
+            ts_list = await suggest_fallback_timestamps(FFMPEG_PATH, session.main_video, dur, count=4)
+            for ts in ts_list:
+                opts = random.sample(FALLBACK_MEME_POOL, k=3)
+                events.append(
+                    {
+                        "timestamp": ts,
+                        "duration": DEFAULT_MEME_CLIP_SECONDS,
+                        "event": f"Ключовий момент на {format_mmss(ts)}",
+                        "recommendation": "Обери найвлучнішу реакцію під цей кадр",
+                        "options": opts,
+                    }
+                )
+
+        session.interactive_events = events
+        session.interactive_idx = 0
+        session.interactive_choices = []
+        session.last_mood = mood
+        session.mode = "idle"
+        await progress.edit_text(
+            f"{err_note}✅ Знайдено <b>{len(events)}</b> моментів"
+            + (f" (настрій: <i>{mood}</i>)" if mood else "")
+            + ". Давай разом оберемо меми!",
+            parse_mode=ParseMode.HTML,
+        )
+        await send_interactive_step(callback.message, session)
+    except Exception as exc:
+        logger.exception("Помилка інтерактивного аналізу")
+        await progress.edit_text(f"❌ Помилка аналізу: {exc}")
+    finally:
+        session.processing = False
+
+
+@router.callback_query(F.data.startswith("pick_opt:"))
+async def cb_pick_option(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    ev_idx, opt_idx = int(parts[1]), int(parts[2])
+    if ev_idx >= len(session.interactive_events):
+        await callback.answer("Цей крок уже неактуальний.")
+        return
+    ev = session.interactive_events[ev_idx]
+    chosen_query = ev["options"][opt_idx]
+    session.interactive_choices = [
+        c for c in session.interactive_choices if c["timestamp"] != ev["timestamp"]
+    ]
+    session.interactive_choices.append(
+        {
+            "timestamp": ev["timestamp"],
+            "duration": ev["duration"],
+            "query": chosen_query,
+            "local_meme": None,
+            "reason": ev["event"],
+        }
+    )
+    session.interactive_idx = ev_idx + 1
+    await callback.answer(f"✅ Обрано: {chosen_query}")
+    try:
+        await callback.message.edit_text(
+            f"✅ <b>{format_mmss(ev['timestamp'])}</b> — обрано: <i>{chosen_query}</i>",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+    await send_interactive_step(callback.message, session)
+
+
+@router.callback_query(F.data.startswith("pick_skip:"))
+async def cb_pick_skip(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    ev_idx = int((callback.data or "pick_skip:0").split(":")[1])
+    if ev_idx < len(session.interactive_events):
+        ev = session.interactive_events[ev_idx]
+        session.interactive_idx = ev_idx + 1
+        try:
+            await callback.message.edit_text(
+                f"⏭ <b>{format_mmss(ev['timestamp'])}</b> — пропущено.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+    await callback.answer("Пропущено")
+    await send_interactive_step(callback.message, session)
+
+
+@router.callback_query(F.data.startswith("pick_custom:"))
+async def cb_pick_custom(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    ev_idx = int((callback.data or "pick_custom:0").split(":")[1])
+    if ev_idx >= len(session.interactive_events):
+        await callback.answer("Крок неактуальний.")
+        return
+    ev = session.interactive_events[ev_idx]
+    session.interactive_idx = ev_idx
+    session.mode = "wait_custom_meme_query"
+    await callback.answer()
+    await callback.message.answer(
+        f"✏️ Напиши назву мему або кадру з фільму для моменту <b>{format_mmss(ev['timestamp'])}</b> "
+        "(наприклад: <i>«Ди Каприо смеется мем»</i> або <i>«Шрек смотрит мем»</i>):",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@router.callback_query(F.data.startswith("pick_local_menu:"))
+async def cb_pick_local_menu(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    ev_idx = int((callback.data or "pick_local_menu:0").split(":")[1])
+    memes = sorted(user_memes_dir(user_id).glob("*.mp4"))
+    if not memes:
+        await callback.answer("Бібліотека порожня.", show_alert=True)
+        return
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"🎭 Мем #{i + 1} ({m.name})",
+                callback_data=f"pick_local:{ev_idx}:{m.name}",
+            )
+        ]
+        for i, m in enumerate(memes[:8])
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"pick_back:{ev_idx}")])
+    await callback.answer()
+    await callback.message.edit_reply_markup(
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+@router.callback_query(F.data.startswith("pick_back:"))
+async def cb_pick_back(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    ev_idx = int((callback.data or "pick_back:0").split(":")[1])
+    session.interactive_idx = ev_idx
+    await callback.answer()
+    await send_interactive_step(callback.message, session)
+
+
+@router.callback_query(F.data.startswith("pick_local:"))
+async def cb_pick_local(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    parts = (callback.data or "").split(":", 2)
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    ev_idx, filename = int(parts[1]), parts[2]
+    target = user_memes_dir(user_id) / Path(filename).name
+    if ev_idx >= len(session.interactive_events) or not target.exists():
+        await callback.answer("Мем не знайдено.", show_alert=True)
+        return
+    ev = session.interactive_events[ev_idx]
+    session.interactive_choices = [
+        c for c in session.interactive_choices if c["timestamp"] != ev["timestamp"]
+    ]
+    session.interactive_choices.append(
+        {
+            "timestamp": ev["timestamp"],
+            "duration": ev["duration"],
+            "query": f"Свій мем ({target.name})",
+            "local_meme": str(target),
+            "reason": ev["event"],
+        }
+    )
+    session.interactive_idx = ev_idx + 1
+    await callback.answer(f"✅ Обрано: {target.name}")
+    try:
+        await callback.message.edit_text(
+            f"✅ <b>{format_mmss(ev['timestamp'])}</b> — обрано зі своєї бібліотеки: <code>{target.name}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+    await send_interactive_step(callback.message, session)
+
+
+@router.callback_query(F.data == "pick_finish")
+async def cb_pick_finish(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    if session.processing:
+        await callback.answer("Монтаж уже триває!", show_alert=True)
+        return
+    if not session.interactive_choices:
+        await callback.answer("Немає жодного обраного мему!", show_alert=True)
+        return
+    await callback.answer("Запускаю монтаж за твоїм вибором...")
+    await run_interactive_render(callback.message, session, user_id)
+
+
+async def run_interactive_render(
+    message: Message, session: UserSession, user_id: int
+) -> None:
+    session.processing = True
+    choices = sorted(session.interactive_choices, key=lambda x: x["timestamp"])
+    progress = await message.answer(
+        f"🔎 1/2: Завантажую обрані тобою меми зі звуком ({len(choices)} шт.)..."
+    )
+    out_file = DATA_DIR / f"coedit_result_{message.chat.id}_{os.getpid()}.mp4"
+
+    try:
+        _, orig_w, orig_h, _ = await probe_video_info(
+            FFMPEG_PATH, FFPROBE_PATH, session.main_video
+        )
+        with tempfile.TemporaryDirectory(prefix="coedit_dl_") as dl_tmp:
+            dl_dir = Path(dl_tmp)
+            cookies_file = prepare_yt_cookies_file(dl_dir)
+            inserts: List[Tuple[float, Path, float]] = []
+            used_queries: List[str] = []
+            final_plan: List[Dict[str, Any]] = []
+            yt_last_err = ""
+
+            for idx, item in enumerate(choices):
+                local_p = Path(item["local_meme"]) if item.get("local_meme") else None
+                if local_p and local_p.exists():
+                    meme_file, source_name, err_txt = local_p, "Своя бібліотека", ""
+                else:
+                    meme_file, source_name, err_txt = await fetch_meme_youtube_first(
+                        item["query"],
+                        dl_dir,
+                        idx,
+                        FFMPEG_PATH,
+                        FFPROBE_PATH,
+                        cookies_file,
+                        [],
+                    )
+                if err_txt and source_name != "YouTube":
+                    yt_last_err = err_txt
+                if meme_file and meme_file.exists():
+                    inserts.append((item["timestamp"], meme_file, item["duration"]))
+                    used_queries.append(
+                        f"{len(inserts)}. {format_mmss(item['timestamp'])} — {item['query']} [{source_name}]"
+                    )
+                    final_plan.append({**item, "source": source_name})
+                    if source_name != "Своя бібліотека":
+                        record_successful_meme(item["query"], source_name, float(item["duration"]))
+
+            session.last_plan = final_plan or choices
+            save_user_session(user_id, session)
+
+            if not inserts:
+                diag = f"\nПричина YouTube: <code>{yt_last_err[:200]}</code>" if yt_last_err else ""
+                await progress.edit_text(
+                    f"⚠️ Не вдалося завантажити жодного обраного мему зі звуком.{diag}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_menu(session),
+                )
+                return
+
+            await progress.edit_text(
+                f"🎬 2/2: Монтую {len(inserts)} обраних вставок ({orig_w}x{orig_h}, без розтягування + розмитий фон)..."
+            )
+            out_w, out_h, out_dur = await render_meme_video(
+                FFMPEG_PATH,
+                FFPROBE_PATH,
+                session.main_video,
+                inserts,
+                out_file,
+            )
+
+        max_up_mb = get_max_upload_mb()
+        size_mb = out_file.stat().st_size / (1024 * 1024)
+        if size_mb > max_up_mb:
+            await progress.edit_text(
+                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (ліміт відправки — {max_up_mb} МБ)."
+            )
+            return
+
+        await progress.edit_text("📤 Надсилаю готове відео...")
+        caption_text = (
+            "🎛 Спільний монтаж готовий!\nОбрані вставки:\n"
+            + "\n".join(used_queries)
+            + "\n\n✏️ Хочеш щось змінити? Просто напиши правки текстом!"
+        )
+        await send_video_smart(
+            message,
+            out_file,
+            caption=caption_text,
+            reply_markup=build_menu(session),
+            width=out_w,
+            height=out_h,
+            duration=out_dur,
+        )
+        await progress.delete()
+    except Exception as exc:
+        logger.exception("Помилка спільного монтажу")
+        await progress.edit_text(
+            f"❌ Помилка під час монтажу:\n<code>{str(exc)[:3500]}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        session.processing = False
+        out_file.unlink(missing_ok=True)
+
+
+@router.callback_query(F.data == "act_ai_auto")
+async def cb_ai_auto(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    session = get_session(user_id)
+    if session.processing:
+        await callback.answer("Зачекай, попередній монтаж ще триває.", show_alert=True)
+        return
+    has_vid = await ensure_main_video_ready(bot, callback.message, session, user_id)
+    if not has_vid:
         await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
         return
 
@@ -2285,6 +2936,31 @@ async def handle_text(message: Message, bot: Bot) -> None:
     found_url = extract_video_url(text)
     if found_url and session.mode not in ("wait_timestamps", "wait_feedback"):
         await run_ingest_from_url(message, session, found_url)
+        return
+
+    if session.mode == "wait_custom_meme_query":
+        session.mode = "idle"
+        ev_idx = session.interactive_idx
+        if ev_idx < len(session.interactive_events):
+            ev = session.interactive_events[ev_idx]
+            session.interactive_choices = [
+                c for c in session.interactive_choices if c["timestamp"] != ev["timestamp"]
+            ]
+            session.interactive_choices.append(
+                {
+                    "timestamp": ev["timestamp"],
+                    "duration": ev["duration"],
+                    "query": text,
+                    "local_meme": None,
+                    "reason": ev["event"],
+                }
+            )
+            session.interactive_idx = ev_idx + 1
+            await message.answer(
+                f"✅ Для <b>{format_mmss(ev['timestamp'])}</b> записано твій мем: <i>{text}</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            await send_interactive_step(message, session)
         return
 
     if session.mode == "wait_timestamps":
