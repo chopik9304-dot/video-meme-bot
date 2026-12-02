@@ -314,6 +314,8 @@ def integrate_video_learning(
 class UserSession:
     mode: str = "idle"  # idle | wait_main | wait_meme | wait_timestamps | wait_learn_video | wait_feedback
     main_video: Optional[Path] = None
+    main_file_id: str = ""
+    main_file_size: int = 0
     memes: List[Path] = field(default_factory=list)
     recent_queries: List[str] = field(default_factory=list)
     last_plan: List[Dict[str, Any]] = field(default_factory=list)
@@ -325,6 +327,30 @@ class UserSession:
 SESSIONS: dict[int, UserSession] = {}
 
 
+def user_session_meta_path(user_id: int) -> Path:
+    d = DATA_DIR / str(user_id)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "session.json"
+
+
+def save_user_session(user_id: int, session: UserSession) -> None:
+    try:
+        meta = {
+            "main_file_id": session.main_file_id,
+            "main_file_size": session.main_file_size,
+            "last_plan": session.last_plan,
+            "last_mood": session.last_mood,
+            "recent_queries": session.recent_queries[-30:],
+            "feedback_history": session.feedback_history[-10:],
+        }
+        user_session_meta_path(user_id).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.warning("Не вдалося зберегти session.json: %s", exc)
+
+
 def get_session(user_id: int) -> UserSession:
     if user_id not in SESSIONS:
         user_dir = DATA_DIR / str(user_id)
@@ -332,10 +358,29 @@ def get_session(user_id: int) -> UserSession:
         memes_dir.mkdir(parents=True, exist_ok=True)
         existing_memes = sorted(memes_dir.glob("*.mp4"))
         main_path = user_dir / "main.mp4"
-        SESSIONS[user_id] = UserSession(
+        sess = UserSession(
             main_video=main_path if main_path.exists() else None,
             memes=existing_memes,
         )
+        meta_path = user_dir / "session.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    sess.main_file_id = str(meta.get("main_file_id") or "")
+                    sess.main_file_size = int(meta.get("main_file_size") or 0)
+                    sess.last_plan = list(meta.get("last_plan") or [])
+                    sess.last_mood = str(meta.get("last_mood") or "")
+                    sess.recent_queries = list(meta.get("recent_queries") or [])
+                    sess.feedback_history = list(meta.get("feedback_history") or [])
+            except Exception as exc:
+                logger.warning("Не вдалося прочитати session.json: %s", exc)
+        SESSIONS[user_id] = sess
+    else:
+        # Завжди підхоплюємо main.mp4 з диска, якщо він там є
+        main_path = DATA_DIR / str(user_id) / "main.mp4"
+        if (not SESSIONS[user_id].main_video or not SESSIONS[user_id].main_video.exists()) and main_path.exists():
+            SESSIONS[user_id].main_video = main_path
     return SESSIONS[user_id]
 
 
@@ -349,6 +394,51 @@ def user_memes_dir(user_id: int) -> Path:
     d = DATA_DIR / str(user_id) / "memes"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+async def ensure_main_video_ready(
+    bot: Bot, message: Message, session: UserSession, user_id: int
+) -> bool:
+    """
+    Гарантує, що основне відео доступне для переробки:
+    1) якщо main.mp4 уже на диску — одразу повертає True;
+    2) якщо користувач відповів (Reply) на відео — підхоплює його;
+    3) якщо є збережений main_file_id — автоматично докачує його з Telegram.
+    """
+    if session.main_video and session.main_video.exists() and session.main_video.stat().st_size > 0:
+        return True
+
+    disk_path = user_main_path(user_id)
+    if disk_path.exists() and disk_path.stat().st_size > 0:
+        session.main_video = disk_path
+        return True
+
+    # Якщо користувач зробив Reply на відео (але не на вже змонтоване, якщо є збережений оригінал)
+    rep = message.reply_to_message
+    if rep and (rep.video or (rep.document and (rep.document.mime_type or "").startswith("video/"))):
+        media = rep.video or rep.document
+        try:
+            await fetch_telegram_file(bot, rep, media.file_id, media.file_size or 0, disk_path)
+            session.main_video = disk_path
+            session.main_file_id = media.file_id
+            session.main_file_size = media.file_size or 0
+            save_user_session(user_id, session)
+            return True
+        except Exception as exc:
+            logger.warning("Не вдалося підхопити відео з Reply: %s", exc)
+
+    # Авто-відновлення за збереженим file_id (якщо файл <= 19 МБ)
+    if session.main_file_id and session.main_file_size <= 19 * 1024 * 1024:
+        try:
+            tg_file = await bot.get_file(session.main_file_id)
+            await bot.download_file(tg_file.file_path, destination=disk_path)
+            if disk_path.exists() and disk_path.stat().st_size > 0:
+                session.main_video = disk_path
+                return True
+        except Exception as exc:
+            logger.warning("Не вдалося авто-відновити main.mp4 за file_id: %s", exc)
+
+    return False
 
 
 async def fetch_telegram_file(
@@ -836,19 +926,20 @@ async def analyze_video_with_gemini(
 
     prompt = (
         f"Ти — топовий TikTok/Reels монтажер. Тривалість відео: {duration:.1f} секунд.\n"
-        f"Уважно ПОДИВИСЬ на події, людей, їжу, реакції, текст у кадрі та ПОСЛУХАЙ звук.\n"
-        f"Підбери {target_count} найсмішніших і найдоречніших моментів рівномірно по всьому відео "
-        f"(між 2.0с та {max(3.0, duration - 2.0):.1f}с), куди вставити короткий мем зі звуком з YouTube (1.6–3.0 сек).\n"
+        f"Уважно ПОДИВИСЬ на конкретні РУХИ, ЖЕСТИ, МІМІКУ та ДІЇ людини в кадрі (наприклад: вкусила/ковтнула їжу, "
+        f"здивовано подивилася, махнула рукою, похитнулася, засміялася, різко повернулася, щось підняла чи впустила) та ПОСЛУХАЙ звук.\n"
+        f"Підбери {target_count} найлогічніших і найсмішніших моментів рівномірно по всьому відео "
+        f"(між 2.0с та {max(3.0, duration - 2.0):.1f}с), куди вставити короткий мем зі звуком з YouTube (1.6–2.8 сек).\n"
         f"{user_block}{avoid_block}\n"
-        "КРИТИЧНО ВАЖЛИВІ ПРАВИЛА ДЛЯ ПОЛЯ query:\n"
-        "1. Запит має бути НАЗВОЮ ВІДОМОГО ВІРУСНОГО МЕМУ ДЛЯ МОНТАЖУ, який легко знайти на YouTube зі звуком (2–4 слова + 'мем').\n"
-        "   Добре: 'кот в шоке мем', 'вкуснотища мем', 'о май гад мем', 'это фиаско братан мем', 'крик сурка мем', 'аплодисменты мем', 'что происходит мем', 'кайф мем'.\n"
-        "   Погано: занадто довгі або вигадані фрази, яких немає на YouTube.\n"
-        "2. ДОРЕЧНІСТЬ: кожен мем має реально пасувати до того, що відбувається в кадрі саме на цій секунді.\n"
-        "3. Якщо в кадрі сім'я чи діти — тільки добрий гумор без трешу і матюків.\n"
-        "4. Мова query — ТІЛЬКИ українська або російська.\n\n"
+        "ГОЛОВНІ ПРАВИЛА ЛОГІКИ ТА ВЛУЧАННЯ:\n"
+        "1. ПРИВ'ЯЗКА ДО РУХУ/ДІЇ: кожен мем має бути прямою реакцією або пародією на КОНКРЕТНИЙ РУХ чи емоцію людини саме на цій секунді "
+        "(наприклад: людина швидко їсть -> 'кот быстро ест мем' або 'вкуснотища мем'; здивування/погляд -> 'кот в шоке мем' або 'подозрительный взгляд мем'; "
+        "незграбний рух/фейл -> 'это фиаско братан мем'; радість/танець -> 'радостный кот танцует мем'; схвалення/круто -> 'аплодисменты мем' або 'кайф мем').\n"
+        "2. ТОЧНИЙ ТАЙМІНГ: став timestamp одразу ПІСЛЯ завершення ключового руху чи фрази (щоб мем виглядав як логічний панчлайн, а не перебивав дію на півслові).\n"
+        "3. РЕАЛЬНИЙ ЗАПИТ ДЛЯ YOUTUBE: поле query — коротка популярна назва відомого мему зі звуком (2–4 слова + 'мем'), ТІЛЬКИ українською або російською.\n"
+        "4. ДОРЕЧНІСТЬ: жодного рандому! Якщо в кадрі сім'я чи діти — тільки добрий гумор без трешу і матюків.\n\n"
         "Поверни ТІЛЬКИ JSON:\n"
-        f'{{"mood": "коротко про що відео", "inserts": [{{"timestamp": 12.5, "duration": {min(2.6, learned_dur):.1f}, "query": "відомий мем для монтажу", "reason": "що відбувається в кадрі в цей момент"}}]}}'
+        f'{{"mood": "коротко про що відео", "inserts": [{{"timestamp": 12.5, "duration": {min(2.4, learned_dur):.1f}, "query": "відомий мем під цей рух", "reason": "який саме рух/дія відбувається на цій секунді"}}]}}'
     )
 
     timeout = aiohttp.ClientTimeout(total=210)
@@ -1890,7 +1981,7 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot v9 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
+        "🎬 <b>Video Meme Bot v10 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
@@ -2011,7 +2102,7 @@ async def cb_ai_auto(callback: CallbackQuery) -> None:
         return
 
     await callback.answer("Запускаю AI-монтаж з YouTube...")
-    await run_ai_auto_flow(callback.message, session, feedback_text=None)
+    await run_ai_auto_flow(callback.message, session, feedback_text=None, user_id=callback.from_user.id)
 
 
 async def run_learn_from_message_video(
@@ -2153,10 +2244,13 @@ async def handle_video(message: Message, bot: Bot) -> None:
             dest = user_main_path(message.from_user.id)
             await fetch_telegram_file(bot, message, media.file_id, file_size, dest)
             session.main_video = dest
+            session.main_file_id = media.file_id
+            session.main_file_size = file_size
             session.last_plan.clear()
             session.last_mood = ""
             session.feedback_history.clear()
             session.mode = "idle"
+            save_user_session(message.from_user.id, session)
             dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
             await wait_msg.edit_text(
                 f"✅ Основне відео збережено ({dur:.1f} сек, {w}x{h}).\n"
@@ -2181,7 +2275,7 @@ async def handle_video(message: Message, bot: Bot) -> None:
 
 
 @router.message(F.text)
-async def handle_text(message: Message) -> None:
+async def handle_text(message: Message, bot: Bot) -> None:
     session = get_session(message.from_user.id)
     text = (message.text or "").strip()
 
@@ -2228,22 +2322,26 @@ async def handle_text(message: Message) -> None:
         await run_manual_render(message, session, inserts)
         return
 
-    if session.main_video and session.main_video.exists():
+    has_video = await ensure_main_video_ready(bot, message, session, message.from_user.id)
+    if has_video:
         if session.processing:
             await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
             return
         session.mode = "idle"
-        await run_ai_auto_flow(message, session, feedback_text=text)
+        await run_ai_auto_flow(message, session, feedback_text=text, user_id=message.from_user.id)
         return
 
     await message.answer(
-        "Спочатку завантаж основне відео, або скористайся кнопками меню:",
+        "Спочатку завантаж основне відео (або зроби Reply на потрібне відео зі своїми правками):",
         reply_markup=build_menu(session),
     )
 
 
 async def run_ai_auto_flow(
-    message: Message, session: UserSession, feedback_text: Optional[str] = None
+    message: Message,
+    session: UserSession,
+    feedback_text: Optional[str] = None,
+    user_id: Optional[int] = None,
 ) -> None:
     session.processing = True
     step1_text = (
@@ -2358,6 +2456,8 @@ async def run_ai_auto_flow(
             session.recent_queries = session.recent_queries[-30:]
             session.last_plan = final_plan or plan
             session.last_mood = mood
+            if user_id is not None:
+                save_user_session(user_id, session)
 
             if not inserts:
                 diag = f"\nПричина YouTube: <code>{yt_last_err[:200]}</code>" if yt_last_err else ""
