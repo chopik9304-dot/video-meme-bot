@@ -32,8 +32,10 @@ from aiogram.types import (
 
 try:
     from telethon import TelegramClient  # type: ignore
+    from telethon.tl.types import DocumentAttributeVideo  # type: ignore
 except ImportError:
     TelegramClient = None  # type: ignore
+    DocumentAttributeVideo = None  # type: ignore
 
 # ==============================================================================
 # 1. НАЛАШТУВАННЯ ТА ЛОГУВАННЯ
@@ -46,7 +48,7 @@ logging.basicConfig(
 logger = logging.getLogger("video-meme-bot")
 
 # Змінні у Railway -> Variables:
-# BOT_TOKEN, GEMINI_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH, YT_COOKIES (або YT_COOKIES_B64)
+# BOT_TOKEN, GEMINI_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH, YT_COOKIES_B64 (або YT_COOKIES)
 DEFAULT_BOT_TOKEN = ""
 DEFAULT_GEMINI_API_KEY = ""
 
@@ -60,23 +62,26 @@ STANDARD_UPLOAD_MB = 50
 MTPROTO_DOWNLOAD_MB = 1000
 MTPROTO_UPLOAD_MB = 1000
 
-DEFAULT_MEME_CLIP_SECONDS = 2.2
-MIN_MEME_CLIP_SECONDS = 1.5
-MAX_MEME_CLIP_SECONDS = 2.8
-MAX_AUTO_INSERTS = 8
+DEFAULT_MEME_CLIP_SECONDS = 2.4
+MIN_MEME_CLIP_SECONDS = 1.4
+MAX_MEME_CLIP_SECONDS = 3.5
+MAX_AUTO_INSERTS = 10
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
 
+# Популярні, реально існуючі на YouTube мем-вставки зі звуком (резерв)
 FALLBACK_MEME_POOL = [
-    "милый кот в шоке реакция мем",
-    "радостный кот танцует мем",
-    "аплодисменты овации реакция мем",
-    "удивленный кот смотрит мем",
-    "милая собака улыбается мем",
-    "вау круто реакция мем",
-    "смешной кот хлопает глазами мем",
-    "трогательно до слез мем",
-    "красавчик одобряю мем",
+    "кот в шоке мем",
+    "что происходит мем",
+    "о май гад мем",
+    "вкуснотища мем",
+    "аплодисменты мем",
+    "вау реакция мем",
+    "это фиаско братан мем",
+    "кайф мем",
+    "крик сурка мем",
+    "удивленный кот мем",
+    "смешной смех мем",
     "неловкая пауза сверчки мем",
 ]
 
@@ -164,11 +169,14 @@ def prepare_yt_cookies_file(target_dir: Path) -> Optional[Path]:
     if not content or len(content) < 20:
         return None
 
-    if not content.lstrip().startswith("# Netscape HTTP Cookie File"):
-        content = "# Netscape HTTP Cookie File\n" + content.lstrip()
+    lines = [ln for ln in content.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    if not lines[0].startswith("# Netscape HTTP Cookie File"):
+        lines.insert(0, "# Netscape HTTP Cookie File")
 
     cookie_path = target_dir / "yt_cookies.txt"
-    cookie_path.write_text(content + "\n", encoding="utf-8")
+    cookie_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cookie_path
 
 
@@ -201,10 +209,10 @@ def default_learned_style() -> Dict[str, Any]:
     return {
         "learned_videos": 0,
         "avg_clip_duration": DEFAULT_MEME_CLIP_SECONDS,
-        "avg_gap_seconds": 8.0,
+        "avg_gap_seconds": 10.0,
         "style_notes": [],
         "successful_queries": [],
-        "source_hits": {"Coub": 0, "YouTube": 0, "Своя бібліотека": 0},
+        "source_hits": {"YouTube": 0, "Coub": 0, "Своя бібліотека": 0},
     }
 
 
@@ -241,7 +249,7 @@ def record_successful_meme(query: str, source_name: str, clip_dur: float) -> Non
         existing.append(q_clean)
         style["successful_queries"] = existing[-40:]
 
-    hits = style.setdefault("source_hits", {"Coub": 0, "YouTube": 0, "Своя бібліотека": 0})
+    hits = style.setdefault("source_hits", {"YouTube": 0, "Coub": 0, "Своя бібліотека": 0})
     hits[source_name] = int(hits.get(source_name, 0)) + 1
 
     prev_avg = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
@@ -269,8 +277,8 @@ def integrate_video_learning(
 
     if gaps:
         avg_new_gap = sum(gaps) / len(gaps)
-        avg_new_gap = max(4.0, min(15.0, avg_new_gap))
-        old_gap = float(style.get("avg_gap_seconds") or 8.0)
+        avg_new_gap = max(4.0, min(20.0, avg_new_gap))
+        old_gap = float(style.get("avg_gap_seconds") or 10.0)
         style["avg_gap_seconds"] = round(old_gap * 0.65 + avg_new_gap * 0.35, 2)
 
     queries = list(style.get("successful_queries") or [])
@@ -292,16 +300,19 @@ def integrate_video_learning(
 
 
 # ==============================================================================
-# 3. СТАН КОРИСТУВАЧІВ І ЗАВАНТАЖЕННЯ/ВІДПРАВКА ФАЙЛІВ (AIOGRAM + TELETHON)
+# 3. СТАН КОРИСТУВАЧІВ І ЗАВАНТАЖЕННЯ/ВІДПРАВКА ФАЙЛІВ
 # ==============================================================================
 
 
 @dataclass
 class UserSession:
-    mode: str = "idle"
+    mode: str = "idle"  # idle | wait_main | wait_meme | wait_timestamps | wait_learn_video | wait_feedback
     main_video: Optional[Path] = None
     memes: List[Path] = field(default_factory=list)
     recent_queries: List[str] = field(default_factory=list)
+    last_plan: List[Dict[str, Any]] = field(default_factory=list)
+    last_mood: str = ""
+    feedback_history: List[str] = field(default_factory=list)
     processing: bool = False
 
 
@@ -360,236 +371,52 @@ async def send_video_smart(
     video_path: Path,
     caption: str,
     reply_markup: InlineKeyboardMarkup,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    duration: Optional[int] = None,
 ) -> None:
+    """
+    Надсилає відео з явними width/height, щоб Telegram ніколи не розтягував прев'ю та плеєр.
+    """
     size_mb = video_path.stat().st_size / (1024 * 1024)
     if size_mb > 48 and TG_CLIENT is not None:
+        attrs = []
+        if DocumentAttributeVideo is not None and width and height:
+            attrs.append(
+                DocumentAttributeVideo(
+                    duration=int(duration or 0),
+                    w=int(width),
+                    h=int(height),
+                    supports_streaming=True,
+                )
+            )
         await TG_CLIENT.send_file(
             message.chat.id,
             file=str(video_path),
             caption=caption[:1000],
             supports_streaming=True,
+            attributes=attrs or None,
         )
-        await message.answer("👇 Обери наступну дію:", reply_markup=reply_markup)
+        await message.answer("👇 Напиши правки текстом або обери дію:", reply_markup=reply_markup)
         return
 
-    await message.answer_video(
-        video=FSInputFile(video_path),
-        caption=caption[:1000],
-        reply_markup=reply_markup,
-    )
-
-
-# ==============================================================================
-# 4. ЗАВАНТАЖЕННЯ ВІДЕО-ДОБІРКИ МЕМІВ ЗА ПОСИЛАННЯМ ТА НАРІЗКА МЕМІВ
-# ==============================================================================
-
-
-def _yt_base_opts(cookies_file: Optional[Path] = None) -> Dict[str, Any]:
-    opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
+    kwargs: Dict[str, Any] = {
+        "video": FSInputFile(video_path),
+        "caption": caption[:1000],
+        "reply_markup": reply_markup,
+        "supports_streaming": True,
     }
-    if cookies_file and cookies_file.exists():
-        # З cookies використовуємо web/mweb клієнти, бо android-клієнт ігнорує cookies
-        opts["cookiefile"] = str(cookies_file)
-        opts["extractor_args"] = {"youtube": {"player_client": ["web", "mweb"]}}
-    else:
-        opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
-    return opts
+    if width and height:
+        kwargs["width"] = int(width)
+        kwargs["height"] = int(height)
+    if duration:
+        kwargs["duration"] = int(duration)
 
-
-def _download_reference_video_sync(
-    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
-) -> Optional[Path]:
-    opts: Dict[str, Any] = {
-        **_yt_base_opts(cookies_file),
-        "retries": 2,
-        "ffmpeg_location": ffmpeg_path,
-        "format": (
-            "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
-            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=720]/best"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": str(out_dir / "ref_pack.%(ext)s"),
-        "max_filesize": 250 * 1024 * 1024,
-    }
-
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except Exception as exc:
-        logger.warning("Не вдалося скачати відео-добірку (%s): %s", url, exc)
-        return None
-
-    files = sorted(out_dir.glob("ref_pack.*"))
-    return files[0] if files else None
-
-
-async def download_reference_video_by_url(
-    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
-) -> Optional[Path]:
-    return await asyncio.to_thread(
-        _download_reference_video_sync, url, out_dir, ffmpeg_path, cookies_file
-    )
-
-
-def parse_meme_segments_from_gemini(
-    raw_text: str, max_duration: float
-) -> List[Dict[str, Any]]:
-    cleaned = raw_text.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-    match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.DOTALL)
-    if not match:
-        return []
-    try:
-        data = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        return []
-
-    raw_items = data.get("clips", []) if isinstance(data, dict) else data
-    if not isinstance(raw_items, list):
-        return []
-
-    clips: List[Dict[str, Any]] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        try:
-            start = float(item.get("start", 0.0))
-            dur = float(item.get("duration", DEFAULT_MEME_CLIP_SECONDS))
-        except (TypeError, ValueError):
-            continue
-        dur = max(MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(dur, 1)))
-        if start < 0.0 or start >= max_duration - 0.5:
-            continue
-        if start + dur > max_duration:
-            dur = round(max_duration - start, 2)
-        if dur < 1.0:
-            continue
-        label = str(item.get("label") or "мем з добірки").strip()
-        clips.append({"start": round(start, 2), "duration": dur, "label": label})
-        if len(clips) >= 12:
-            break
-
-    return clips
-
-
-async def extract_meme_clips_from_pack_video(
-    api_key: Optional[str],
-    pack_video: Path,
-    duration: float,
-    dest_memes_dir: Path,
-    ffmpeg_path: str,
-    ffprobe_path: Optional[str],
-) -> List[Path]:
-    _, _, _, has_audio = await probe_video_info(ffmpeg_path, ffprobe_path, pack_video)
-    segments_plan: List[Dict[str, Any]] = []
-    size_mb = pack_video.stat().st_size / (1024 * 1024)
-
-    if api_key and size_mb <= 80:
-        prompt = (
-            f"Це відео-добірка мемів тривалістю {duration:.1f} секунд. "
-            "Знайди до 8 найяскравіших та найсмішніших коротких мем-моментів (по 1.5–2.8 сек кожен).\n"
-            "Поверни ТІЛЬКИ JSON у форматі:\n"
-            '{"clips": [{"start": 3.0, "duration": 2.2, "label": "короткий опис мему"}]}'
-        )
-        timeout = aiohttp.ClientTimeout(total=180)
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            file_name: Optional[str] = None
-            try:
-                file_name, file_uri = await _upload_and_wait_gemini_file(
-                    http, api_key, pack_video
-                )
-                payload = {
-                    "contents": [
-                        {
-                            "parts": [
-                                {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
-                                {"text": prompt},
-                            ]
-                        }
-                    ],
-                    "generationConfig": {
-                        "temperature": 0.6,
-                        "responseMimeType": "application/json",
-                    },
-                }
-                for model in GEMINI_MODELS:
-                    gen_url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{model}:generateContent?key={api_key}"
-                    )
-                    async with http.post(gen_url, json=payload) as g_resp:
-                        if g_resp.status == 200:
-                            g_data = await g_resp.json()
-                            candidates = g_data.get("candidates") or []
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts", [])
-                                text = "".join(p.get("text", "") for p in parts)
-                                segments_plan = parse_meme_segments_from_gemini(
-                                    text, max_duration=duration
-                                )
-                                if segments_plan:
-                                    break
-            except Exception as exc:
-                logger.warning("Gemini clip extraction fallback: %s", exc)
-            finally:
-                await _delete_gemini_file(http, api_key, file_name)
-
-    if not segments_plan:
-        count = min(8, max(2, int(duration // 6)))
-        step = max(2.0, (duration - 3.0) / max(1, count))
-        for i in range(count):
-            st = min(max(0.0, i * step), max(0.0, duration - 2.5))
-            segments_plan.append(
-                {
-                    "start": round(st, 2),
-                    "duration": DEFAULT_MEME_CLIP_SECONDS,
-                    "label": f"мем {i + 1}",
-                }
-            )
-
-    added_files: List[Path] = []
-    durs_learned: List[float] = []
-    labels_learned: List[str] = []
-
-    for seg in segments_plan:
-        existing_count = len(list(dest_memes_dir.glob("*.mp4"))) + 1
-        out_meme = dest_memes_dir / f"meme_{existing_count:03d}.mp4"
-        await normalize_segment(
-            ffmpeg_path,
-            pack_video,
-            out_meme,
-            width=720,
-            height=1280,
-            has_audio=has_audio,
-            start=seg["start"],
-            duration=seg["duration"],
-            blur_bg=True,
-        )
-        if out_meme.exists() and out_meme.stat().st_size > 0:
-            added_files.append(out_meme)
-            durs_learned.append(float(seg["duration"]))
-            if seg.get("label"):
-                labels_learned.append(f"{seg['label']} мем")
-
-    if added_files:
-        integrate_video_learning(
-            durs_learned,
-            gaps=[8.0],
-            discovered_queries=labels_learned,
-            notes=["меми з добірки за посиланням"],
-        )
-
-    return added_files
+    await message.answer_video(**kwargs)
 
 
 # ==============================================================================
-# 5. ПАРСИНГ ТАЙМКОДІВ ТА JSON ВІД GEMINI
+# 4. ПАРСИНГ ТАЙМКОДІВ ТА JSON ВІД GEMINI
 # ==============================================================================
 
 
@@ -623,6 +450,12 @@ def parse_timestamps(text: str, max_duration: Optional[float] = None) -> List[fl
         if not filtered or (t - filtered[-1]) >= 0.5:
             filtered.append(t)
     return filtered
+
+
+def format_mmss(sec: float) -> str:
+    total = max(0, int(round(sec)))
+    m, s = divmod(total, 60)
+    return f"{m}:{s:02d}"
 
 
 def parse_gemini_meme_plan(
@@ -696,9 +529,51 @@ def parse_gemini_meme_plan(
     plan.sort(key=lambda x: x["timestamp"])
     filtered: List[Dict[str, Any]] = []
     for entry in plan:
-        if not filtered or (entry["timestamp"] - filtered[-1]["timestamp"]) >= 3.2:
+        if not filtered or (entry["timestamp"] - filtered[-1]["timestamp"]) >= 2.5:
             filtered.append(entry)
     return mood, filtered[:MAX_AUTO_INSERTS]
+
+
+def parse_meme_segments_from_gemini(
+    raw_text: str, max_duration: float
+) -> List[Dict[str, Any]]:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.DOTALL)
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return []
+
+    raw_items = data.get("clips", []) if isinstance(data, dict) else data
+    if not isinstance(raw_items, list):
+        return []
+
+    clips: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = float(item.get("start", 0.0))
+            dur = float(item.get("duration", DEFAULT_MEME_CLIP_SECONDS))
+        except (TypeError, ValueError):
+            continue
+        dur = max(MIN_MEME_CLIP_SECONDS, min(MAX_MEME_CLIP_SECONDS, round(dur, 1)))
+        if start < 0.0 or start >= max_duration - 0.5:
+            continue
+        if start + dur > max_duration:
+            dur = round(max_duration - start, 2)
+        if dur < 1.0:
+            continue
+        label = str(item.get("label") or "мем з добірки").strip()
+        clips.append({"start": round(start, 2), "duration": dur, "label": label})
+        if len(clips) >= 12:
+            break
+
+    return clips
 
 
 def parse_learned_patterns_json(raw_text: str) -> Dict[str, Any]:
@@ -739,15 +614,19 @@ def parse_learned_patterns_json(raw_text: str) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 6. GEMINI API (САМОНАВЧАННЯ НА ВІДЕО + ГЕНЕРАЦІЯ ПЛАНУ МОНТАЖУ ПІД НАСТРІЙ)
+# 5. GEMINI API (АНАЛІЗ ВІДЕО + УРАХУВАННЯ ПРАВОК КОРИСТУВАЧА)
 # ==============================================================================
 
 
 async def _prepare_gemini_analysis_clip(
-    ffmpeg_path: str, video_path: Path, tmp_dir: Path
+    ffmpeg_path: str, video_path: Path, duration: float, tmp_dir: Path
 ) -> Path:
+    """
+    Створює легку проксі-копію 360p@8fps для довгих (>45с) або великих (>15 МБ) відео,
+    щоб Gemini швидко аналізував ролик без таймаутів.
+    """
     size_mb = video_path.stat().st_size / (1024 * 1024)
-    if size_mb <= 35:
+    if size_mb <= 15 and duration <= 45:
         return video_path
 
     proxy_path = tmp_dir / "gemini_proxy.mp4"
@@ -757,17 +636,19 @@ async def _prepare_gemini_analysis_clip(
         "-i",
         str(video_path),
         "-vf",
-        "scale=480:-2,fps=15",
+        "scale=trunc(iw*sar/2)*2:ih,setsar=1,scale='min(360,iw)':-2,fps=8",
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
         "-crf",
-        "32",
+        "34",
         "-c:a",
         "aac",
         "-b:a",
-        "64k",
+        "48k",
+        "-ac",
+        "1",
         str(proxy_path),
     )
     if code == 0 and proxy_path.exists() and proxy_path.stat().st_size > 0:
@@ -790,7 +671,7 @@ async def _upload_and_wait_gemini_file(
     ) as resp:
         if resp.status >= 400:
             err_txt = await resp.text()
-            raise RuntimeError(f"Gemini upload error ({resp.status}): {err_txt[:300]}")
+            raise RuntimeError(f"Gemini upload error ({resp.status}): {err_txt[:250]}")
         upload_data = await resp.json()
 
     file_obj = upload_data.get("file", upload_data)
@@ -801,7 +682,7 @@ async def _upload_and_wait_gemini_file(
     if not file_name or not file_uri:
         raise RuntimeError("Gemini не повернув URI завантаженого файлу.")
 
-    for _ in range(30):
+    for _ in range(45):
         if state == "ACTIVE":
             break
         if state == "FAILED":
@@ -836,65 +717,37 @@ async def _delete_gemini_file(
         pass
 
 
-async def learn_from_reference_video(
-    api_key: str, video_path: Path, duration: float
-) -> Dict[str, Any]:
-    prompt = (
-        f"Ти — аналітик вірусного відеомонтажу. Тривалість відео: {duration:.1f}с. "
-        "Подивись це відео та розпізнай використані мем-вставки/перебивки, їхню приблизну тривалість (у сек), "
-        "інтервал між вставками (у сек) та прийом гумору.\n"
-        "Поверни ТІЛЬКИ JSON у форматі:\n"
-        '{"queries": ["пошуковий запит мему ua/ru"], "durations": [2.2], "gaps": [8.0], "notes": ["короткий прийом гумору"]}\n'
-        "Правило: queries пиши українською або російською мовою (2-5 слів + слово 'мем')."
-    )
-    timeout = aiohttp.ClientTimeout(total=180)
-    with tempfile.TemporaryDirectory(prefix="gem_learn_") as tmp:
-        clip_for_ai = await _prepare_gemini_analysis_clip(
-            FFMPEG_PATH, video_path, Path(tmp)
+async def _call_gemini_json(
+    http: aiohttp.ClientSession,
+    api_key: str,
+    parts: List[Dict[str, Any]],
+    temperature: float = 0.65,
+) -> str:
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": temperature,
+            "responseMimeType": "application/json",
+        },
+    }
+    last_err = "Невідома помилка Gemini"
+    for model in GEMINI_MODELS:
+        gen_url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={api_key}"
         )
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            file_name: Optional[str] = None
-            try:
-                file_name, file_uri = await _upload_and_wait_gemini_file(
-                    http, api_key, clip_for_ai
-                )
-                payload = {
-                    "contents": [
-                        {
-                            "parts": [
-                                {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
-                                {"text": prompt},
-                            ]
-                        }
-                    ],
-                    "generationConfig": {
-                        "temperature": 0.5,
-                        "responseMimeType": "application/json",
-                    },
-                }
-                for model in GEMINI_MODELS:
-                    gen_url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{model}:generateContent?key={api_key}"
-                    )
-                    async with http.post(gen_url, json=payload) as g_resp:
-                        if g_resp.status == 200:
-                            g_data = await g_resp.json()
-                            candidates = g_data.get("candidates") or []
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts", [])
-                                text = "".join(p.get("text", "") for p in parts)
-                                parsed = parse_learned_patterns_json(text)
-                                if parsed["queries"] or parsed["durations"] or parsed["notes"]:
-                                    return integrate_video_learning(
-                                        parsed["durations"],
-                                        parsed["gaps"],
-                                        parsed["queries"],
-                                        parsed["notes"],
-                                    )
-                return integrate_video_learning([], [], [], ["динамічні короткі вставки"])
-            finally:
-                await _delete_gemini_file(http, api_key, file_name)
+        async with http.post(gen_url, json=payload) as g_resp:
+            if g_resp.status == 200:
+                g_data = await g_resp.json()
+                candidates = g_data.get("candidates") or []
+                if candidates:
+                    out_parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in out_parts)
+                    if text.strip():
+                        return text
+            else:
+                last_err = f"{model}: HTTP {g_resp.status} {(await g_resp.text())[:200]}"
+    raise RuntimeError(last_err)
 
 
 async def analyze_video_with_gemini(
@@ -902,60 +755,52 @@ async def analyze_video_with_gemini(
     video_path: Path,
     duration: float,
     avoid_queries: Optional[List[str]] = None,
+    user_instructions: Optional[str] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     style = load_learned_style()
     learned_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
-    learned_gap = float(style.get("avg_gap_seconds") or 8.0)
-    target_count = max(
-        3, min(MAX_AUTO_INSERTS, int(duration // max(6.0, learned_gap)) + 1)
-    )
+    if duration <= 30:
+        target_count = 3
+    elif duration <= 75:
+        target_count = 5
+    elif duration <= 140:
+        target_count = 6
+    else:
+        target_count = 7
 
     avoid_block = ""
     if avoid_queries:
         recent_str = ", ".join(f"'{q}'" for q in avoid_queries[-15:])
-        avoid_block = (
-            f"\nЗАБОРОНЕНО повторювати ці меми (вони вже були в попередніх відео): {recent_str}.\n"
-        )
+        avoid_block = f"\nНЕ повторюй ці меми: {recent_str}.\n"
 
-    learned_block = ""
-    if style.get("learned_videos", 0) > 0 or style.get("successful_queries"):
-        notes_part = ", ".join((style.get("style_notes") or [])[-4:])
-        ex_part = ", ".join((style.get("successful_queries") or [])[-8:])
-        learned_block = (
-            f"\nСАМОНАВЧАННЯ (вивчено відео: {style.get('learned_videos', 0)}, "
-            f"рекомендована довжина вставки: {learned_dur:.1f}с):\n"
-            f"- Вивчені прийоми: {notes_part or 'доречні візуальні та звукові реакції'}\n"
-            f"- Приклади вдалих UA/RU запитів (для натхнення стилю, але вигадуй НОВІ): {ex_part}\n"
+    user_block = ""
+    if user_instructions:
+        user_block = (
+            f"\nПЕРШОЧЕРГОВІ ПОБАЖАННЯ КОРИСТУВАЧА (ОБОВ'ЯЗКОВО ВИКОНАЙ):\n"
+            f"{user_instructions}\n"
         )
 
     prompt = (
-        f"Ти — професійний TikTok/Reels відеомонтажер із бездоганним смаком і почуттям контексту. "
-        f"Тривалість відео: {duration:.1f} секунд. "
-        f"КРОК 1 (АНАЛІЗ НАСТРОЮ ТА АТМОСФЕРИ): спочатку визнач жанр і настрій ролика "
-        f"(сімейне свято / день народження / їжа та готування / діти / подарунки / гумор / фейл / тренування / авто / побутовий влог).\n"
-        f"КРОК 2 (ТОЧКОВІ РЕАКЦІЇ): уважно ПОДИВИСЬ на кожну дію, міміку, емоції людей у кадрі та ПОСЛУХАЙ звук/слова. "
-        f"Запропонуй {target_count} найбільш влучних моментів "
-        f"(між 1.2с та {max(1.8, duration - 1.2):.1f}с), куди органічно вставити коротку мем-реакцію на 1.5–2.8 секунди.\n\n"
-        "СУВОРІ ПРАВИЛА ПІДБОРУ:\n"
-        "1. ВІДПОВІДНІСТЬ НАСТРОЮ: якщо в кадрі діти, сім'я, квіти, кульки, привітання, їжа або теплий момент — "
-        "підбирай ВИКЛЮЧНО добрі, милі, апетитні, святкові або легкі кумедні реакції. "
-        "СУВОРО ЗАБОРОНЕНО для сімейних/дитячих відео пропонувати треш, агресію, чорний гумор чи крики!\n"
-        "2. КОНКРЕТНІСТЬ ПОШУКУ: запит у полі query має бути простим і популярним на YouTube (2–4 слова + 'мем'), "
-        "наприклад: 'кот в шоке мем', 'вкуснотища мем', 'аплодисменты мем', 'вау реакция мем'.\n"
-        "3. МЕНШЕ СМІТТЯ — КРАЩЕ ВЛУЧАННЯ: став вставки у ключові емоційні піки рівномірно по всьому відео.\n"
-        f"{learned_block}{avoid_block}\n"
-        "Поверни ТІЛЬКИ валідний JSON у форматі:\n"
-        f'{{"mood": "коротко настрій відео", "inserts": [{{"timestamp": 3.2, "duration": {min(2.6, learned_dur):.1f}, "query": "точний запит реакції", "reason": "чому це пасує до моменту"}}]}}\n'
-        "ОБОВ'ЯЗКОВІ ПРАВИЛА:\n"
-        "- Поле query — ВИКЛЮЧНО українською або російською мовою (НІЯКОЇ англійської!).\n"
-        "- Поле duration — від 1.5 до 2.8 секунд.\n"
-        "- Жодних повторів однакових мемів у цьому відео."
+        f"Ти — топовий TikTok/Reels монтажер. Тривалість відео: {duration:.1f} секунд.\n"
+        f"Уважно ПОДИВИСЬ на події, людей, їжу, реакції, текст у кадрі та ПОСЛУХАЙ звук.\n"
+        f"Підбери {target_count} найсмішніших і найдоречніших моментів рівномірно по всьому відео "
+        f"(між 2.0с та {max(3.0, duration - 2.0):.1f}с), куди вставити короткий мем зі звуком з YouTube (1.6–3.0 сек).\n"
+        f"{user_block}{avoid_block}\n"
+        "КРИТИЧНО ВАЖЛИВІ ПРАВИЛА ДЛЯ ПОЛЯ query:\n"
+        "1. Запит має бути НАЗВОЮ ВІДОМОГО ВІРУСНОГО МЕМУ ДЛЯ МОНТАЖУ, який легко знайти на YouTube зі звуком (2–4 слова + 'мем').\n"
+        "   Добре: 'кот в шоке мем', 'вкуснотища мем', 'о май гад мем', 'это фиаско братан мем', 'крик сурка мем', 'аплодисменты мем', 'что происходит мем', 'кайф мем'.\n"
+        "   Погано: занадто довгі або вигадані фрази, яких немає на YouTube.\n"
+        "2. ДОРЕЧНІСТЬ: кожен мем має реально пасувати до того, що відбувається в кадрі саме на цій секунді.\n"
+        "3. Якщо в кадрі сім'я чи діти — тільки добрий гумор без трешу і матюків.\n"
+        "4. Мова query — ТІЛЬКИ українська або російська.\n\n"
+        "Поверни ТІЛЬКИ JSON:\n"
+        f'{{"mood": "коротко про що відео", "inserts": [{{"timestamp": 12.5, "duration": {min(2.6, learned_dur):.1f}, "query": "відомий мем для монтажу", "reason": "що відбувається в кадрі в цей момент"}}]}}'
     )
 
-    timeout = aiohttp.ClientTimeout(total=180)
+    timeout = aiohttp.ClientTimeout(total=210)
     with tempfile.TemporaryDirectory(prefix="gem_ana_") as tmp:
         clip_for_ai = await _prepare_gemini_analysis_clip(
-            FFMPEG_PATH, video_path, Path(tmp)
+            FFMPEG_PATH, video_path, duration, Path(tmp)
         )
         async with aiohttp.ClientSession(timeout=timeout) as http:
             file_name: Optional[str] = None
@@ -963,83 +808,232 @@ async def analyze_video_with_gemini(
                 file_name, file_uri = await _upload_and_wait_gemini_file(
                     http, api_key, clip_for_ai
                 )
-                payload = {
-                    "contents": [
-                        {
-                            "parts": [
-                                {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
-                                {"text": prompt},
-                            ]
-                        }
+                text = await _call_gemini_json(
+                    http,
+                    api_key,
+                    [
+                        {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
+                        {"text": prompt},
                     ],
-                    "generationConfig": {
-                        "temperature": 0.65,
-                        "responseMimeType": "application/json",
-                    },
-                }
+                    temperature=0.6,
+                )
+                mood, plan = parse_gemini_meme_plan(
+                    text, max_duration=duration, default_clip_sec=learned_dur
+                )
+                if not plan:
+                    raise RuntimeError("Gemini повернув порожній план вставок.")
+                return mood, plan
+            finally:
+                await _delete_gemini_file(http, api_key, file_name)
 
-                last_err = "Невідома помилка Gemini"
-                for model in GEMINI_MODELS:
-                    gen_url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{model}:generateContent?key={api_key}"
+
+async def revise_plan_with_gemini(
+    api_key: str,
+    video_path: Path,
+    duration: float,
+    current_plan: List[Dict[str, Any]],
+    current_mood: str,
+    feedback_text: str,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    Враховує текстові правки користувача та оновлює план вставок мемів.
+    Якщо поточний план уже є — працює швидко, а за потреби переглядає відео.
+    """
+    plan_json = json.dumps(current_plan, ensure_ascii=False, indent=2)
+    prompt = (
+        f"Ти — відеомонтажер, який переробляє монтаж за правками користувача.\n"
+        f"Тривалість відео: {duration:.1f} секунд. Попередній настрій: {current_mood or 'невідомо'}.\n"
+        f"ПОТОЧНИЙ ПЛАН ВСТАВОК:\n{plan_json}\n\n"
+        f"ПРАВКИ КОРИСТУВАЧА (ВИКОНАЙ ТОЧНО):\n{feedback_text}\n\n"
+        "Правила:\n"
+        "- Якщо користувач просить прибрати певний мем — видали його.\n"
+        "- Якщо просить замінити мем або додати на конкретному таймкоді — заміни/додай саме там.\n"
+        "- Якщо просить більше/менше мемів, іншу тему, іншу довжину (1.4–3.5с) — перебудуй план під його запит.\n"
+        "- Поле query — короткий популярний запит відомого YouTube-мему зі звуком українською або російською (2–4 слова + 'мем').\n"
+        "- Усі timestamp мають бути в межах від 1.0 до "
+        f"{max(2.0, duration - 1.0):.1f} секунд.\n\n"
+        "Поверни ТІЛЬКИ JSON:\n"
+        '{"mood": "оновлений опис стилю", "inserts": [{"timestamp": 12.5, "duration": 2.3, "query": "популярний мем", "reason": "з урахуванням правки"}]}'
+    )
+
+    timeout = aiohttp.ClientTimeout(total=180)
+    # Якщо відео є і користувач просить знайти нові моменти у відео — передаємо відео
+    need_video = (not current_plan) or any(
+        kw in feedback_text.lower()
+        for kw in ("перероби все", "інші моменти", "додай ще", "більше мем", "подивись", "де ")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="gem_rev_") as tmp:
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            file_name: Optional[str] = None
+            try:
+                parts: List[Dict[str, Any]] = []
+                if need_video and video_path.exists():
+                    clip_for_ai = await _prepare_gemini_analysis_clip(
+                        FFMPEG_PATH, video_path, duration, Path(tmp)
                     )
-                    async with http.post(gen_url, json=payload) as g_resp:
-                        if g_resp.status == 200:
-                            g_data = await g_resp.json()
-                            candidates = g_data.get("candidates") or []
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts", [])
-                                text = "".join(p.get("text", "") for p in parts)
-                                mood, plan = parse_gemini_meme_plan(
-                                    text,
-                                    max_duration=duration,
-                                    default_clip_sec=learned_dur,
-                                )
-                                if plan:
-                                    return mood, plan
-                        else:
-                            last_err = f"{model}: HTTP {g_resp.status} {(await g_resp.text())[:250]}"
+                    file_name, file_uri = await _upload_and_wait_gemini_file(
+                        http, api_key, clip_for_ai
+                    )
+                    parts.append({"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}})
+                parts.append({"text": prompt})
 
-                raise RuntimeError(f"Gemini не повернув план вставок ({last_err}).")
+                text = await _call_gemini_json(http, api_key, parts, temperature=0.55)
+                mood, plan = parse_gemini_meme_plan(
+                    text, max_duration=duration, default_clip_sec=DEFAULT_MEME_CLIP_SECONDS
+                )
+                if not plan:
+                    raise RuntimeError("Не вдалося сформувати оновлений план за правками.")
+                return mood or current_mood, plan
+            finally:
+                await _delete_gemini_file(http, api_key, file_name)
+
+
+async def learn_from_reference_video(
+    api_key: str, video_path: Path, duration: float
+) -> Dict[str, Any]:
+    prompt = (
+        f"Ти — аналітик вірусного відеомонтажу. Тривалість відео: {duration:.1f}с. "
+        "Подивись це відео та розпізнай використані мем-вставки, їхню тривалість (сек), "
+        "інтервал між вставками (сек) та прийом гумору.\n"
+        "Поверни ТІЛЬКИ JSON:\n"
+        '{"queries": ["пошуковий запит мему ua/ru"], "durations": [2.2], "gaps": [10.0], "notes": ["прийом гумору"]}'
+    )
+    timeout = aiohttp.ClientTimeout(total=180)
+    with tempfile.TemporaryDirectory(prefix="gem_learn_") as tmp:
+        clip_for_ai = await _prepare_gemini_analysis_clip(
+            FFMPEG_PATH, video_path, duration, Path(tmp)
+        )
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            file_name: Optional[str] = None
+            try:
+                file_name, file_uri = await _upload_and_wait_gemini_file(
+                    http, api_key, clip_for_ai
+                )
+                text = await _call_gemini_json(
+                    http,
+                    api_key,
+                    [
+                        {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
+                        {"text": prompt},
+                    ],
+                    temperature=0.5,
+                )
+                parsed = parse_learned_patterns_json(text)
+                return integrate_video_learning(
+                    parsed["durations"],
+                    parsed["gaps"],
+                    parsed["queries"],
+                    parsed["notes"],
+                )
+            except Exception:
+                return integrate_video_learning([], [], [], ["динамічні короткі вставки"])
             finally:
                 await _delete_gemini_file(http, api_key, file_name)
 
 
 # ==============================================================================
-# 7. РОЗУМНИЙ ПОШУК МЕМІВ: СВОЯ БІБЛІОТЕКА -> YOUTUBE -> РЕЛЕВАНТНИЙ COUB
+# 6. ПОШУК І ЗАВАНТАЖЕННЯ МЕМІВ ІЗ YOUTUBE (ГАРАНТОВАНО ЗІ ЗВУКОМ!)
 # ==============================================================================
 
 
-def pick_best_youtube_entry(
-    entries: List[Dict[str, Any]], max_sec: int = 12
-) -> Optional[Dict[str, Any]]:
-    valid = []
+def _yt_client_profiles(cookies_file: Optional[Path]) -> List[Dict[str, Any]]:
+    """
+    Повертає набір профілів yt-dlp від найнадійнішого до резервного:
+    1) з cookies (tv/web_safari/mweb),
+    2) з cookies (стандартний клієнт yt-dlp),
+    3) без cookies через android_vr/ios (часто обходить bot-check на датацентрах).
+    """
+    profiles: List[Dict[str, Any]] = []
+    if cookies_file and cookies_file.exists():
+        profiles.append(
+            {
+                "cookiefile": str(cookies_file),
+                "extractor_args": {"youtube": {"player_client": ["tv", "web_safari", "mweb"]}},
+            }
+        )
+        profiles.append({"cookiefile": str(cookies_file)})
+    profiles.append(
+        {"extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}}}
+    )
+    profiles.append(
+        {"extractor_args": {"youtube": {"player_client": ["tv_embedded", "web"]}}}
+    )
+    return profiles
+
+
+def pick_youtube_candidates(
+    entries: List[Dict[str, Any]], max_sec: int = 25
+) -> List[str]:
+    """Повертає до 4 найкращих URL коротких мем-відео без довгих добірок."""
+    scored: List[Tuple[float, str]] = []
+    bad_words = (
+        "подборка",
+        "сборник",
+        "компиляция",
+        "1 час",
+        "10 часов",
+        "все мемы",
+        "топ 10",
+        "топ 50",
+        "100 мемов",
+    )
     for entry in entries:
         if not entry:
             continue
-        dur = entry.get("duration")
-        url = entry.get("webpage_url") or entry.get("url")
+        vid_id = entry.get("id")
+        url = (
+            f"https://www.youtube.com/watch?v={vid_id}"
+            if vid_id
+            else (entry.get("webpage_url") or entry.get("url"))
+        )
+        if not url:
+            continue
         title = str(entry.get("title") or "").lower()
-        if not url or not isinstance(dur, (int, float)):
+        if any(bw in title for bw in bad_words):
             continue
-        if any(bad in title for bad in ("подборка", "сборник", "компиляция", "1 час", "10 часов")):
-            continue
-        if 1 <= dur <= max_sec:
-            valid.append((abs(dur - 3.0), entry))
 
-    if not valid:
-        return None
-    valid.sort(key=lambda x: x[0])
-    top_candidates = [item[1] for item in valid[:2]]
-    return random.choice(top_candidates)
+        dur = entry.get("duration")
+        if isinstance(dur, (int, float)):
+            if dur < 1 or dur > max_sec:
+                continue
+            score = abs(dur - 4.0)
+        else:
+            # Якщо extract_flat не повернув тривалість — даємо нижчий пріоритет, але не відкидаємо
+            score = 15.0
+
+        if "мем" in title or "монтаж" in title or "реакц" in title or "meme" in title:
+            score -= 2.0
+        scored.append((score, url))
+
+    scored.sort(key=lambda x: x[0])
+    seen: set[str] = set()
+    urls: List[str] = []
+    for _, u in scored:
+        if u not in seen:
+            seen.add(u)
+            urls.append(u)
+        if len(urls) >= 4:
+            break
+    return urls
 
 
 def build_youtube_search_queries(query: str) -> List[str]:
-    base = query.strip()
+    base = re.sub(r"\s+", " ", query.strip())
+    words = [w for w in base.split() if len(w) >= 2]
+    queries: List[str] = []
     if "мем" in base.lower():
-        return [f"ytsearch6:{base} для монтажа", f"ytsearch6:{base}"]
-    return [f"ytsearch6:{base} мем для монтажа", f"ytsearch6:{base} мем"]
+        queries.append(f"ytsearch8:{base} для монтажа")
+        queries.append(f"ytsearch8:{base}")
+    else:
+        queries.append(f"ytsearch8:{base} мем для монтажа")
+        queries.append(f"ytsearch8:{base} мем")
+    if len(words) > 2:
+        short = " ".join(words[:2])
+        if "мем" not in short.lower():
+            short += " мем"
+        queries.append(f"ytsearch8:{short}")
+    return queries
 
 
 def _download_youtube_meme_sync(
@@ -1048,69 +1042,148 @@ def _download_youtube_meme_sync(
     idx: int,
     ffmpeg_path: str,
     cookies_file: Optional[Path] = None,
-) -> Optional[Path]:
-    base_opts = _yt_base_opts(cookies_file)
-    search_opts = {**base_opts, "extract_flat": "in_playlist"}
+) -> Tuple[Optional[Path], str]:
+    """
+    Шукає і скачує мем-кліп із YouTube зі звуком.
+    Повертає (шлях_до_файлу, діагностична_помилка_якщо_не_вийшло).
+    """
+    profiles = _yt_client_profiles(cookies_file)
     search_queries = build_youtube_search_queries(query)
-    chosen_url: Optional[str] = None
+    candidate_urls: List[str] = []
+    last_err = ""
 
+    # Крок 1: пошук кандидатів
     for sq in search_queries:
-        try:
-            with yt_dlp.YoutubeDL(search_opts) as ydl:
-                info = ydl.extract_info(sq, download=False)
-                entries = (info or {}).get("entries") or []
-                picked = pick_best_youtube_entry(entries, max_sec=12)
-                if not picked:
-                    picked = pick_best_youtube_entry(entries, max_sec=25)
-                if picked:
-                    vid_id = picked.get("id")
-                    chosen_url = (
-                        f"https://www.youtube.com/watch?v={vid_id}"
-                        if vid_id
-                        else (picked.get("webpage_url") or picked.get("url"))
-                    )
-                    break
-        except Exception as exc:
-            logger.warning("YouTube search skip для '%s': %s", sq, exc)
+        for prof in profiles[:2]:
+            search_opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "socket_timeout": 15,
+                "extract_flat": "in_playlist",
+                **prof,
+            }
+            try:
+                with yt_dlp.YoutubeDL(search_opts) as ydl:
+                    info = ydl.extract_info(sq, download=False)
+                    entries = (info or {}).get("entries") or []
+                    urls = pick_youtube_candidates(entries, max_sec=25)
+                    if not urls:
+                        urls = pick_youtube_candidates(entries, max_sec=60)
+                    if urls:
+                        candidate_urls.extend(u for u in urls if u not in candidate_urls)
+                        break
+            except Exception as exc:
+                last_err = str(exc)[:180]
+                logger.warning("YouTube search skip (%s): %s", sq, last_err)
+        if len(candidate_urls) >= 3:
+            break
 
-    if not chosen_url:
-        return None
+    if not candidate_urls:
+        return None, last_err or "YouTube не повернув коротких результатів"
 
-    out_template = str(out_dir / f"yt_meme_{idx:02d}.%(ext)s")
-    dl_opts = {
-        **base_opts,
-        "retries": 1,
-        "ffmpeg_location": ffmpeg_path,
-        "format": (
-            "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
-            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=720]/best"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": out_template,
-        "max_filesize": 25 * 1024 * 1024,
-    }
+    # Крок 2: скачування першого робочого кліпу зі звуком
+    for c_idx, video_url in enumerate(candidate_urls[:3]):
+        out_stem = f"yt_meme_{idx:02d}_{c_idx}"
+        out_template = str(out_dir / f"{out_stem}.%(ext)s")
 
-    try:
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            ydl.download([chosen_url])
-    except Exception as exc:
-        logger.warning("YouTube download blocked/failed (%s): %s", chosen_url, exc)
-        return None
+        for prof in profiles:
+            dl_opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "socket_timeout": 20,
+                "retries": 1,
+                "ffmpeg_location": ffmpeg_path,
+                # Обов'язково беремо потік зі звуком (або відео+аудіо зі злиттям)
+                "format": (
+                    "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
+                    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+                    "bestvideo[height<=720]+bestaudio/"
+                    "best[height<=720][acodec!=none]/best"
+                ),
+                "merge_output_format": "mp4",
+                "outtmpl": out_template,
+                "max_filesize": 25 * 1024 * 1024,
+                **prof,
+            }
+            try:
+                with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                    ydl.download([video_url])
+                found = [
+                    p
+                    for p in sorted(out_dir.glob(f"{out_stem}.*"))
+                    if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}
+                    and p.stat().st_size > 1024
+                ]
+                if found:
+                    return found[0], ""
+            except Exception as exc:
+                last_err = str(exc)[:180]
+                logger.warning("YouTube dl fail (%s): %s", video_url, last_err)
 
-    candidates = sorted(out_dir.glob(f"yt_meme_{idx:02d}.*"))
-    return candidates[0] if candidates else None
+    return None, last_err or "Не вдалося скачати відео з YouTube"
 
 
-async def download_youtube_meme(
+async def download_youtube_meme_with_audio(
     query: str,
     out_dir: Path,
     idx: int,
     ffmpeg_path: str,
+    ffprobe_path: Optional[str],
     cookies_file: Optional[Path] = None,
+) -> Tuple[Optional[Path], str]:
+    path, err = await asyncio.to_thread(
+        _download_youtube_meme_sync, query, out_dir, idx, ffmpeg_path, cookies_file
+    )
+    if not path or not path.exists():
+        return None, err
+
+    # Перевіряємо, що у скачаному мемі реально є звук
+    dur, _, _, has_audio = await probe_video_info(ffmpeg_path, ffprobe_path, path)
+    if not has_audio or dur < 0.8:
+        logger.warning("Пропускаємо YouTube-кліп без звуку або занадто короткий: %s", path.name)
+        return None, "кліп без звуку"
+    return path, ""
+
+
+def _download_reference_video_sync(
+    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
+) -> Optional[Path]:
+    for prof in _yt_client_profiles(cookies_file):
+        opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 25,
+            "retries": 2,
+            "ffmpeg_location": ffmpeg_path,
+            "format": (
+                "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+                "best[height<=720]/best"
+            ),
+            "merge_output_format": "mp4",
+            "outtmpl": str(out_dir / "ref_pack.%(ext)s"),
+            "max_filesize": 250 * 1024 * 1024,
+            **prof,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            files = sorted(out_dir.glob("ref_pack.*"))
+            if files:
+                return files[0]
+        except Exception as exc:
+            logger.warning("Reference download skip (%s): %s", url, exc)
+    return None
+
+
+async def download_reference_video_by_url(
+    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
 ) -> Optional[Path]:
     return await asyncio.to_thread(
-        _download_youtube_meme_sync, query, out_dir, idx, ffmpeg_path, cookies_file
+        _download_reference_video_sync, url, out_dir, ffmpeg_path, cookies_file
     )
 
 
@@ -1126,7 +1199,7 @@ def extract_coub_media_urls(coub_item: Dict[str, Any]) -> Tuple[Optional[str], O
     audio_dict = html5.get("audio") or {}
 
     video_url = None
-    for q in ("med", "high", "higher"):
+    for q in ("high", "med", "higher"):
         cand = video_dict.get(q)
         if isinstance(cand, dict) and cand.get("url"):
             video_url = str(cand["url"])
@@ -1142,95 +1215,48 @@ def extract_coub_media_urls(coub_item: Dict[str, Any]) -> Tuple[Optional[str], O
     return video_url, audio_url
 
 
-def score_coub_candidate(
-    coub_item: Dict[str, Any], query_tokens: List[str]
-) -> Tuple[int, Optional[str], Optional[str]]:
-    """
-    Оцінює релевантність Coub-ролика: відсіює NSFW/жесть,
-    дає пріоритет точним збігам, але дозволяє м'який фолбек,
-    щоб не зривати монтаж до 1 мему.
-    """
-    if coub_item.get("age_restricted") or coub_item.get("age_restricted_by_admin"):
-        return -1, None, None
-
-    v_url, a_url = extract_coub_media_urls(coub_item)
-    if not v_url:
-        return -1, None, None
-
-    title = str(coub_item.get("title") or "").lower()
-    tags_raw = coub_item.get("tags") or []
-    tags_str = " ".join(
-        str(t.get("title") or t.get("value") or "")
-        for t in tags_raw
-        if isinstance(t, dict)
-    ).lower()
-    haystack = f"{title} {tags_str}"
-
-    banned_words = ("nsfw", "gore", "porn", "18+", "смерть", "кровь", "жесть", "ужасы", "крипи")
-    if any(bw in haystack for bw in banned_words):
-        return -1, None, None
-
-    token_hits = sum(1 for tok in query_tokens if tok[:4] in haystack)
-    dur = float(coub_item.get("duration") or 5.0)
-    dur_bonus = 2 if 1.2 <= dur <= 8.0 else 0
-    return token_hits * 10 + dur_bonus, v_url, a_url
-
-
-async def download_coub_meme(
-    query: str, out_dir: Path, idx: int, ffmpeg_path: str
+async def download_coub_meme_with_audio(
+    query: str, out_dir: Path, idx: int, ffmpeg_path: str, ffprobe_path: Optional[str]
 ) -> Optional[Path]:
+    """Резервний пошук на Coub — бере ТІЛЬКИ кліпи зі звуком."""
     clean_q = re.sub(r"\b(мем|для монтажа|реакция)\b", "", query, flags=re.IGNORECASE).strip()
-    words = [w for w in clean_q.split() if len(w) >= 3]
     search_variants = [query.strip()]
     if clean_q and clean_q.lower() != query.strip().lower():
         search_variants.append(clean_q)
-    if len(words) > 2:
-        search_variants.append(" ".join(words[:2]))
 
-    query_tokens = [
-        tok.lower()
-        for tok in re.findall(r"[а-яіїєґa-z0-9]{3,}", clean_q or query, flags=re.IGNORECASE)
-        if tok.lower() not in {"мем", "для", "монтажа", "реакция", "видео"}
-    ]
-
-    timeout = aiohttp.ClientTimeout(total=25)
+    timeout = aiohttp.ClientTimeout(total=20)
     headers = {"User-Agent": "Mozilla/5.0 (compatible; VideoMemeBot/1.0)"}
 
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
-        picked_urls: Tuple[Optional[str], Optional[str]] = (None, None)
-
+        picked: Tuple[Optional[str], Optional[str]] = (None, None)
         for variant in search_variants:
             url = (
                 f"https://coub.com/api/v2/search/coubs"
-                f"?q={quote_plus(variant)}&order_by=relevance&per_page=15"
+                f"?q={quote_plus(variant)}&order_by=relevance&per_page=10"
             )
             try:
                 async with http.get(url) as resp:
                     if resp.status != 200:
                         continue
                     data = await resp.json()
-                    coubs = data.get("coubs") or []
-                    scored: List[Tuple[int, str, Optional[str]]] = []
-                    for c in coubs:
-                        sc, v_url, a_url = score_coub_candidate(c, query_tokens)
-                        if sc >= 0 and v_url:
-                            scored.append((sc, v_url, a_url))
-                    if scored:
-                        scored.sort(key=lambda x: x[0], reverse=True)
-                        top = scored[:3]
-                        chosen = random.choice(top)
-                        picked_urls = (chosen[1], chosen[2])
+                    for c in data.get("coubs") or []:
+                        if c.get("age_restricted"):
+                            continue
+                        v_url, a_url = extract_coub_media_urls(c)
+                        if v_url and (a_url or "share" in v_url):
+                            picked = (v_url, a_url)
+                            break
+                    if picked[0]:
                         break
             except Exception as exc:
-                logger.warning("Помилка пошуку Coub для '%s': %s", variant, exc)
+                logger.warning("Coub search err: %s", exc)
 
-        video_url, audio_url = picked_urls
+        video_url, audio_url = picked
         if not video_url:
             return None
 
-        vid_path = out_dir / f"coub_raw_v_{idx:02d}.mp4"
+        vid_path = out_dir / f"coub_v_{idx:02d}.mp4"
         out_path = out_dir / f"coub_meme_{idx:02d}.mp4"
-
         try:
             async with http.get(video_url) as v_resp:
                 if v_resp.status != 200:
@@ -1238,18 +1264,19 @@ async def download_coub_meme(
                 vid_path.write_bytes(await v_resp.read())
 
             if not audio_url:
+                _, _, _, has_a = await probe_video_info(ffmpeg_path, ffprobe_path, vid_path)
+                if not has_a:
+                    return None
                 vid_path.rename(out_path)
                 return out_path
 
-            aud_path = out_dir / f"coub_raw_a_{idx:02d}.mp3"
+            aud_path = out_dir / f"coub_a_{idx:02d}.mp3"
             async with http.get(audio_url) as a_resp:
-                if a_resp.status == 200:
-                    aud_path.write_bytes(await a_resp.read())
-                else:
-                    vid_path.rename(out_path)
-                    return out_path
+                if a_resp.status != 200:
+                    return None
+                aud_path.write_bytes(await a_resp.read())
 
-            code, _, err = await run_subprocess(
+            code, _, _ = await run_subprocess(
                 ffmpeg_path,
                 "-y",
                 "-i",
@@ -1265,60 +1292,56 @@ async def download_coub_meme(
             )
             if code == 0 and out_path.exists():
                 return out_path
-            logger.warning("Coub merge warning: %s", err[-200:])
-            vid_path.rename(out_path)
-            return out_path
         except Exception as exc:
-            logger.warning("Помилка завантаження Coub (%s): %s", video_url, exc)
-            return None
+            logger.warning("Coub dl err: %s", exc)
+    return None
 
 
-async def fetch_meme_any_source(
+async def fetch_meme_youtube_first(
     query: str,
     out_dir: Path,
     idx: int,
     ffmpeg_path: str,
+    ffprobe_path: Optional[str],
     cookies_file: Optional[Path],
     local_memes: List[Path],
-) -> Tuple[Optional[Path], str]:
+) -> Tuple[Optional[Path], str, str]:
+    """
+    Пріоритет:
+    1) Своя бібліотека (якщо користувач додав меми вручну),
+    2) YouTube зі звуком (основне джерело),
+    3) YouTube зі звуком за спрощеним запитом,
+    4) Coub зі звуком (останній резерв).
+    """
     if local_memes:
-        return local_memes[idx % len(local_memes)], "Своя бібліотека"
+        return local_memes[idx % len(local_memes)], "Своя бібліотека", ""
 
-    if cookies_file:
-        yt_file = await download_youtube_meme(
-            query, out_dir, idx, ffmpeg_path, cookies_file=cookies_file
-        )
-        if yt_file and yt_file.exists():
-            return yt_file, "YouTube"
+    yt_file, yt_err = await download_youtube_meme_with_audio(
+        query, out_dir, idx, ffmpeg_path, ffprobe_path, cookies_file=cookies_file
+    )
+    if yt_file and yt_file.exists():
+        return yt_file, "YouTube", ""
 
-    coub_file = await download_coub_meme(query, out_dir, idx, ffmpeg_path)
+    # Друга спроба на YouTube із популярним коротким запитом
+    fb_query = random.choice(FALLBACK_MEME_POOL)
+    yt_fb, yt_err2 = await download_youtube_meme_with_audio(
+        fb_query, out_dir, idx + 50, ffmpeg_path, ffprobe_path, cookies_file=cookies_file
+    )
+    if yt_fb and yt_fb.exists():
+        return yt_fb, "YouTube", ""
+
+    # Останній резерв — Coub, але ТІЛЬКИ зі звуком
+    coub_file = await download_coub_meme_with_audio(
+        query, out_dir, idx, ffmpeg_path, ffprobe_path
+    )
     if coub_file and coub_file.exists():
-        return coub_file, "Coub"
+        return coub_file, "Coub", yt_err or yt_err2
 
-    if not cookies_file:
-        yt_file = await download_youtube_meme(
-            query, out_dir, idx, ffmpeg_path, cookies_file=None
-        )
-        if yt_file and yt_file.exists():
-            return yt_file, "YouTube"
-
-    # Резервна спроба з коротким популярним запитом, щоб не залишатися без мемів
-    fallback_q = random.choice(FALLBACK_MEME_POOL)
-    if cookies_file:
-        yt_fb = await download_youtube_meme(
-            fallback_q, out_dir, idx, ffmpeg_path, cookies_file=cookies_file
-        )
-        if yt_fb and yt_fb.exists():
-            return yt_fb, "YouTube"
-    coub_fb = await download_coub_meme(fallback_q, out_dir, idx, ffmpeg_path)
-    if coub_fb and coub_fb.exists():
-        return coub_fb, "Coub"
-
-    return None, "none"
+    return None, "none", yt_err or yt_err2
 
 
 # ==============================================================================
-# 8. РОБОТА З FFmpeg (ПРАВИЛЬНА ОРІЄНТАЦІЯ + SETSAR=1 + РОЗМИТИЙ ФОН)
+# 7. FFmpeg: ПРАВИЛЬНІ ПРОПОРЦІЇ (SAR -> DAR -> ROTATION) + BLUR-ФОН + ЗВУК
 # ==============================================================================
 
 
@@ -1336,12 +1359,25 @@ async def run_subprocess(*cmd: str) -> Tuple[int, str, str]:
     )
 
 
+def _apply_sar_and_rotation(
+    width: int, height: int, sar_num: int, sar_den: int, rotation: int
+) -> Tuple[int, int]:
+    """Обчислює реальні розміри відображення (Display Width x Height) без розтягування."""
+    disp_w = width
+    disp_h = height
+    if sar_num > 0 and sar_den > 0 and sar_num != sar_den:
+        disp_w = int(round(width * sar_num / sar_den))
+    if abs(rotation) % 180 == 90:
+        disp_w, disp_h = disp_h, disp_w
+    return max(2, disp_w), max(2, disp_h)
+
+
 async def probe_video_info(
     ffmpeg_path: str, ffprobe_path: Optional[str], video_path: Path
 ) -> Tuple[float, int, int, bool]:
     """
-    Визначає тривалість, реальні ширину/висоту (з урахуванням повороту iPhone 90°/-90°)
-    та наявність аудіодоріжки.
+    Визначає тривалість, реальні display width/height (з урахуванням SAR та повороту iPhone)
+    і наявність аудіодоріжки.
     """
     if ffprobe_path:
         code, out, _ = await run_subprocess(
@@ -1349,7 +1385,7 @@ async def probe_video_info(
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation",
+            "format=duration:stream=codec_type,width,height,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation",
             "-of",
             "json",
             str(video_path),
@@ -1359,11 +1395,18 @@ async def probe_video_info(
                 data = json.loads(out)
                 duration = float(data.get("format", {}).get("duration", 0.0))
                 width, height, has_audio = 720, 1280, False
-                rotation = 0
+                sar_num, sar_den, rotation = 1, 1, 0
                 for st in data.get("streams", []):
                     if st.get("codec_type") == "video":
                         width = int(st.get("width") or width)
                         height = int(st.get("height") or height)
+                        sar_str = str(st.get("sample_aspect_ratio") or "")
+                        if ":" in sar_str:
+                            parts = sar_str.split(":")
+                            try:
+                                sar_num, sar_den = int(parts[0]), int(parts[1])
+                            except ValueError:
+                                pass
                         tags = st.get("tags") or {}
                         if tags.get("rotate"):
                             try:
@@ -1378,10 +1421,11 @@ async def probe_video_info(
                                     pass
                     elif st.get("codec_type") == "audio":
                         has_audio = True
-                if abs(rotation) in (90, 270):
-                    width, height = height, width
                 if duration > 0:
-                    return duration, width, height, has_audio
+                    disp_w, disp_h = _apply_sar_and_rotation(
+                        width, height, sar_num, sar_den, rotation
+                    )
+                    return duration, disp_w, disp_h, has_audio
             except Exception:
                 pass
 
@@ -1398,16 +1442,26 @@ async def probe_video_info(
         if res_match
         else (720, 1280)
     )
+    sar_match = re.search(r"SAR\s+(\d+):(\d+)", err)
+    sar_num, sar_den = (
+        (int(sar_match.group(1)), int(sar_match.group(2))) if sar_match else (1, 1)
+    )
     rot_match = re.search(r"(?:rotate\s*:\s*|rotation of\s*)(-?\d+)", err)
-    if rot_match and abs(int(rot_match.group(1))) in (90, 270):
-        width, height = height, width
+    rotation = int(rot_match.group(1)) if rot_match else 0
 
+    disp_w, disp_h = _apply_sar_and_rotation(width, height, sar_num, sar_den, rotation)
     has_audio = bool(re.search(r"Stream #\d+:\d+.*Audio:", err))
-    return duration, width, height, has_audio
+    return duration, disp_w, disp_h, has_audio
 
 
 def clamp_dimensions(width: int, height: int, max_side: int = 720) -> Tuple[int, int]:
-    scale = min(1.0, max_side / max(width, height, 1))
+    """Зберігає точні пропорції відео, обмежуючи меншу або більшу сторону для швидкого рендеру."""
+    max_long = 1280 if height > width else 1280
+    scale = min(1.0, max_long / max(width, height, 1))
+    # Для економії RAM на Railway тримаємо коротку сторону <= 720
+    short_side = min(width, height) * scale
+    if short_side > max_side:
+        scale *= max_side / short_side
     w = max(2, int(round(width * scale / 2)) * 2)
     h = max(2, int(round(height * scale / 2)) * 2)
     return w, h
@@ -1424,6 +1478,13 @@ async def normalize_segment(
     duration: Optional[float] = None,
     blur_bg: bool = False,
 ) -> None:
+    """
+    Конвертує сегмент у точні пропорції width x height:
+    - СПОЧАТКУ приводить пікселі до квадратних (scale=trunc(iw*sar/2)*2:ih,setsar=1),
+      що на 100% усуває розтягування картинки.
+    - Для мемів (blur_bg=True) повністю вписує кадр із розмитим фоном.
+    - Вирівнює гучність і додає плавний перехід звуку.
+    """
     cmd = [ffmpeg_path, "-y"]
     if start is not None:
         cmd += ["-ss", f"{start:.3f}"]
@@ -1434,22 +1495,24 @@ async def normalize_segment(
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
 
+    pre_square = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
+
     if blur_bg:
-        # setsar=1 гарантує відсутність розтягування картинки при склеюванні
         filter_complex = (
-            "[0:v]split=2[bg][fg];"
+            f"[0:v]{pre_square},split=2[bg][fg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1,boxblur=15:2[bg_blur];"
+            f"crop={width}:{height},setsar=1,boxblur=16:2[bg_blur];"
             f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fg_fit];"
             "[bg_blur][fg_fit]overlay=(W-w)/2:(H-h)/2,fps=30,setsar=1,format=yuv420p[vout]"
         )
         cmd += ["-filter_complex", filter_complex, "-map", "[vout]"]
         if has_audio:
-            cmd += ["-map", "0:a:0"]
+            cmd += ["-map", "0:a:0", "-af", "dynaudnorm=f=150:g=15"]
         else:
             cmd += ["-map", "1:a:0", "-shortest"]
     else:
         vf = (
+            f"{pre_square},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
             "setsar=1,fps=30,format=yuv420p"
@@ -1464,9 +1527,11 @@ async def normalize_segment(
         "-preset",
         "ultrafast",
         "-crf",
-        "26",
+        "25",
         "-threads",
         "2",
+        "-video_track_timescale",
+        "30000",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -1490,36 +1555,8 @@ async def normalize_segment(
 async def suggest_fallback_timestamps(
     ffmpeg_path: str, main_video: Path, duration: float, count: int
 ) -> List[float]:
-    target_inserts = max(2, min(count, max(2, int(duration // 9))))
+    target_inserts = max(3, min(count, max(3, int(duration // 22))))
     target_inserts = min(target_inserts, MAX_AUTO_INSERTS)
-
-    _, _, err = await run_subprocess(
-        ffmpeg_path,
-        "-i",
-        str(main_video),
-        "-vf",
-        "select='gt(scene,0.35)',showinfo",
-        "-f",
-        "null",
-        "-",
-    )
-    scene_times = [
-        round(float(m), 2)
-        for m in re.findall(r"pts_time:(\d+(?:\.\d+)?)", err)
-        if 1.2 <= float(m) <= max(1.8, duration - 1.2)
-    ]
-
-    chosen: List[float] = []
-    min_gap = max(3.5, duration / (target_inserts + 1.5))
-    for t in scene_times:
-        if not chosen or (t - chosen[-1]) >= min_gap:
-            chosen.append(t)
-        if len(chosen) >= target_inserts:
-            break
-
-    if chosen:
-        return chosen
-
     step = duration / (target_inserts + 1)
     return [round(step * (i + 1), 2) for i in range(target_inserts)]
 
@@ -1530,7 +1567,8 @@ async def render_meme_video(
     main_video: Path,
     inserts: List[Tuple[float, Path, float]],
     output_path: Path,
-) -> None:
+) -> Tuple[int, int, int]:
+    """Рендерить фінальне відео та повертає (target_w, target_h, total_duration_sec)."""
     duration, orig_w, orig_h, main_has_audio = await probe_video_info(
         ffmpeg_path, ffprobe_path, main_video
     )
@@ -1544,6 +1582,7 @@ async def render_meme_video(
     if not valid_inserts:
         raise RuntimeError("Немає жодної коректної вставки для монтажу.")
 
+    total_dur = duration
     with tempfile.TemporaryDirectory(prefix="meme_render_") as tmp:
         tmp_dir = Path(tmp)
         segments: List[Path] = []
@@ -1572,6 +1611,8 @@ async def render_meme_video(
                 ffmpeg_path, ffprobe_path, meme_src
             )
             clip_dur = min(meme_dur, max_clip_sec)
+            # Якщо мем довший за 6с — пропускаємо 0.3с можливого чорного інтро
+            meme_start = 0.3 if meme_dur > clip_dur + 1.0 else 0.0
             meme_seg = tmp_dir / f"seg_{seg_idx:03d}.mp4"
             await normalize_segment(
                 ffmpeg_path,
@@ -1580,11 +1621,12 @@ async def render_meme_video(
                 target_w,
                 target_h,
                 meme_has_audio,
-                start=0.0,
+                start=meme_start,
                 duration=clip_dur,
                 blur_bg=True,
             )
             segments.append(meme_seg)
+            total_dur += clip_dur
             seg_idx += 1
             cursor = ts
 
@@ -1626,9 +1668,99 @@ async def render_meme_video(
         if code != 0:
             raise RuntimeError(f"Помилка склеювання FFmpeg:\n{err[-600:]}")
 
+    return target_w, target_h, int(round(total_dur))
+
+
+async def extract_meme_clips_from_pack_video(
+    api_key: Optional[str],
+    pack_video: Path,
+    duration: float,
+    dest_memes_dir: Path,
+    ffmpeg_path: str,
+    ffprobe_path: Optional[str],
+) -> List[Path]:
+    _, _, _, has_audio = await probe_video_info(ffmpeg_path, ffprobe_path, pack_video)
+    segments_plan: List[Dict[str, Any]] = []
+    size_mb = pack_video.stat().st_size / (1024 * 1024)
+
+    if api_key and size_mb <= 80:
+        prompt = (
+            f"Це відео-добірка мемів тривалістю {duration:.1f} секунд. "
+            "Знайди до 8 найяскравіших коротких мем-моментів (по 1.5–2.8 сек кожен).\n"
+            'Поверни ТІЛЬКИ JSON: {"clips": [{"start": 3.0, "duration": 2.2, "label": "опис мему"}]}'
+        )
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            file_name: Optional[str] = None
+            try:
+                file_name, file_uri = await _upload_and_wait_gemini_file(
+                    http, api_key, pack_video
+                )
+                text = await _call_gemini_json(
+                    http,
+                    api_key,
+                    [
+                        {"fileData": {"mimeType": "video/mp4", "fileUri": file_uri}},
+                        {"text": prompt},
+                    ],
+                    temperature=0.6,
+                )
+                segments_plan = parse_meme_segments_from_gemini(text, max_duration=duration)
+            except Exception as exc:
+                logger.warning("Gemini clip extraction fallback: %s", exc)
+            finally:
+                await _delete_gemini_file(http, api_key, file_name)
+
+    if not segments_plan:
+        count = min(8, max(2, int(duration // 6)))
+        step = max(2.0, (duration - 3.0) / max(1, count))
+        for i in range(count):
+            st = min(max(0.0, i * step), max(0.0, duration - 2.5))
+            segments_plan.append(
+                {
+                    "start": round(st, 2),
+                    "duration": DEFAULT_MEME_CLIP_SECONDS,
+                    "label": f"мем {i + 1}",
+                }
+            )
+
+    added_files: List[Path] = []
+    durs_learned: List[float] = []
+    labels_learned: List[str] = []
+
+    for seg in segments_plan:
+        existing_count = len(list(dest_memes_dir.glob("*.mp4"))) + 1
+        out_meme = dest_memes_dir / f"meme_{existing_count:03d}.mp4"
+        await normalize_segment(
+            ffmpeg_path,
+            pack_video,
+            out_meme,
+            width=720,
+            height=1280,
+            has_audio=has_audio,
+            start=seg["start"],
+            duration=seg["duration"],
+            blur_bg=True,
+        )
+        if out_meme.exists() and out_meme.stat().st_size > 0:
+            added_files.append(out_meme)
+            durs_learned.append(float(seg["duration"]))
+            if seg.get("label"):
+                labels_learned.append(f"{seg['label']} мем")
+
+    if added_files:
+        integrate_video_learning(
+            durs_learned,
+            gaps=[10.0],
+            discovered_queries=labels_learned,
+            notes=["меми з добірки за посиланням"],
+        )
+
+    return added_files
+
 
 # ==============================================================================
-# 9. КЛАВІАТУРА ТА ОБРОБНИКИ TELEGRAM
+# 8. КЛАВІАТУРА ТА ОБРОБНИКИ TELEGRAM (З РЕЖИМОМ ПРАВОК І ПЕРЕРОБКИ)
 # ==============================================================================
 
 router = Router()
@@ -1649,33 +1781,48 @@ def build_menu(session: UserSession) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                text="🔥 TikTok AI-монтаж (під настрій)",
+                text="🔥 TikTok AI-монтаж (YouTube зі звуком)",
                 callback_data="act_ai_auto",
             )
         ],
-        [
-            InlineKeyboardButton(
-                text=f"🧠 Навчити на відео / посиланні ({learned_cnt})",
-                callback_data="act_learn_video",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"🎭 Додати свій мем (зараз: {memes_count})",
-                callback_data="act_meme",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⏱ Монтаж по таймкодах",
-                callback_data="act_manual",
-            ),
-            InlineKeyboardButton(
-                text="🗑 Очистити меми",
-                callback_data="act_clear_memes",
-            ),
-        ],
     ]
+
+    if session.main_video and session.main_video.exists():
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text="✏️ Написати правки і переробити відео",
+                    callback_data="act_feedback",
+                )
+            ]
+        )
+
+    buttons.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text=f"🧠 Навчити на відео / посиланні ({learned_cnt})",
+                    callback_data="act_learn_video",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🎭 Додати свій мем (зараз: {memes_count})",
+                    callback_data="act_meme",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⏱ Монтаж по таймкодах",
+                    callback_data="act_manual",
+                ),
+                InlineKeyboardButton(
+                    text="🗑 Очистити меми",
+                    callback_data="act_clear_memes",
+                ),
+            ],
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -1687,10 +1834,11 @@ def status_text(session: UserSession) -> str:
     )
     memes_count = len([m for m in session.memes if m.exists()])
     ai_ok = "✅ підключено" if get_clean_gemini_key() else "⚠️ додай GEMINI_API_KEY"
-    yt_ok = "✅ cookies активні" if (os.getenv("YT_COOKIES_B64") or os.getenv("YT_COOKIES")) else "⬜ без cookies"
-    style = load_learned_style()
-    learned_cnt = int(style.get("learned_videos", 0))
-    avg_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
+    yt_ok = (
+        "✅ cookies активні"
+        if (os.getenv("YT_COOKIES_B64") or os.getenv("YT_COOKIES"))
+        else "⬜ без cookies"
+    )
     max_dl = get_max_download_mb()
     api_mode = (
         f"✅ Telethon MTProto (до {max_dl} МБ)"
@@ -1698,13 +1846,15 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot v6 (YouTube + Blur-фон + setsar=1)</b> готовий!\n\n"
+        "🎬 <b>Video Meme Bot v7 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
         f"• YouTube джерело: <b>{yt_ok}</b>\n"
-        f"• Вивчено прикладів/добірок: <b>{learned_cnt}</b> (вставки ~<b>{avg_dur:.1f}с</b>)\n"
-        f"• Мемів у своїй бібліотеці: <b>{memes_count}</b>"
+        f"• Своїх мемів у бібліотеці: <b>{memes_count}</b>\n\n"
+        "💡 <b>Фішка:</b> після монтажу просто напиши мені текстом будь-які правки "
+        "(наприклад: <i>«прибери 2-й мем, на 0:20 встав кота в шоці, зроби 6 мемів про їжу»</i>) — "
+        "я врахую їх і перероблю відео!"
     )
 
 
@@ -1725,6 +1875,23 @@ async def cb_wait_main(callback: CallbackQuery) -> None:
     session.mode = "wait_main"
     await callback.message.answer(
         f"📹 Надішли зараз <b>основне відео</b> (до {get_max_download_mb()} МБ).",
+        parse_mode=ParseMode.HTML,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "act_feedback")
+async def cb_wait_feedback(callback: CallbackQuery) -> None:
+    session = get_session(callback.from_user.id)
+    if not session.main_video or not session.main_video.exists():
+        await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
+        return
+    session.mode = "wait_feedback"
+    await callback.message.answer(
+        "✏️ <b>Напиши, що змінити або переробити у відео:</b>\n"
+        "• <i>«Зроби 6 смішних мемів про їжу і апетит»</i>\n"
+        "• <i>«Прибери 1-й мем, а на 0:45 встав кота в шоці»</i>\n"
+        "• <i>«Зроби вставки коротшими по 1.8 сек і додай мем на 1:10»</i>",
         parse_mode=ParseMode.HTML,
     )
     await callback.answer()
@@ -1760,7 +1927,7 @@ async def cb_clear_memes(callback: CallbackQuery) -> None:
             m.unlink(missing_ok=True)
     session.memes.clear()
     await callback.message.answer(
-        "🗑 Усі мем-кліпи з бібліотеки видалено.",
+        "🗑 Усі мем-кліпи з бібліотеки видалено. Тепер бот братиме свіжі меми з YouTube.",
         reply_markup=build_menu(session),
     )
     await callback.answer()
@@ -1799,8 +1966,8 @@ async def cb_ai_auto(callback: CallbackQuery) -> None:
         await callback.answer("Спочатку завантаж основне відео!", show_alert=True)
         return
 
-    await callback.answer("Запускаю TikTok AI-монтаж...")
-    await run_ai_auto_flow(callback.message, session)
+    await callback.answer("Запускаю AI-монтаж з YouTube...")
+    await run_ai_auto_flow(callback.message, session, feedback_text=None)
 
 
 async def run_learn_from_message_video(
@@ -1824,15 +1991,15 @@ async def run_learn_from_message_video(
                 FFPROBE_PATH,
             )
             session.memes.extend(added)
-            if gemini_key:
-                updated = await learn_from_reference_video(gemini_key, ref_path, dur)
-            else:
-                updated = load_learned_style()
+            updated = (
+                await learn_from_reference_video(gemini_key, ref_path, dur)
+                if gemini_key
+                else load_learned_style()
+            )
             session.mode = "idle"
             await wait_msg.edit_text(
                 f"✅ Підтягнуто мемів у бібліотеку: <b>+{len(added)}</b> (всього: <b>{len(session.memes)}</b>)\n"
-                f"• Вивчено відео/добірок: <b>{updated['learned_videos']}</b>\n"
-                f"• Середня довжина вставки: <b>{updated['avg_clip_duration']:.1f}с</b>",
+                f"• Вивчено відео/добірок: <b>{updated['learned_videos']}</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_menu(session),
             )
@@ -1863,8 +2030,7 @@ async def run_ingest_from_url(
             )
             if not downloaded or not downloaded.exists():
                 await wait_msg.edit_text(
-                    "⚠️ Не вдалося завантажити відео за посиланням (перевір <code>YT_COOKIES_B64</code> у Railway "
-                    "або спробуй інше посилання).",
+                    "⚠️ Не вдалося завантажити відео за посиланням (перевір <code>YT_COOKIES_B64</code> у Railway).",
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_menu(session),
                 )
@@ -1880,17 +2046,17 @@ async def run_ingest_from_url(
                 FFPROBE_PATH,
             )
             session.memes.extend(added)
-            if gemini_key:
-                updated = await learn_from_reference_video(gemini_key, downloaded, dur)
-            else:
-                updated = load_learned_style()
+            updated = (
+                await learn_from_reference_video(gemini_key, downloaded, dur)
+                if gemini_key
+                else load_learned_style()
+            )
 
         session.mode = "idle"
         await wait_msg.edit_text(
             f"✅ Готово! Підтягнуто мемів у бібліотеку: <b>+{len(added)}</b> "
-            f"(всього мемів: <b>{len(session.memes)}</b>)\n"
-            f"• Вивчено добірок/відео: <b>{updated['learned_videos']}</b>\n"
-            f"• Рекомендована довжина вставки: <b>{updated['avg_clip_duration']:.1f}с</b>",
+            f"(всього: <b>{len(session.memes)}</b>)\n"
+            f"• Вивчено добірок/відео: <b>{updated['learned_videos']}</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_menu(session),
         )
@@ -1943,11 +2109,14 @@ async def handle_video(message: Message, bot: Bot) -> None:
             dest = user_main_path(message.from_user.id)
             await fetch_telegram_file(bot, message, media.file_id, file_size, dest)
             session.main_video = dest
+            session.last_plan.clear()
+            session.last_mood = ""
+            session.feedback_history.clear()
             session.mode = "idle"
             dur, w, h, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, dest)
             await wait_msg.edit_text(
                 f"✅ Основне відео збережено ({dur:.1f} сек, {w}x{h}).\n"
-                "Тисни <b>«🔥 TikTok AI-монтаж (під настрій)»</b>!",
+                "Тисни <b>«🔥 TikTok AI-монтаж (YouTube зі звуком)»</b> або одразу напиши побажання текстом!",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_menu(session),
             )
@@ -1970,92 +2139,122 @@ async def handle_video(message: Message, bot: Bot) -> None:
 @router.message(F.text)
 async def handle_text(message: Message) -> None:
     session = get_session(message.from_user.id)
-    text = message.text or ""
+    text = (message.text or "").strip()
+
+    if not text:
+        return
 
     found_url = extract_video_url(text)
-    if found_url and session.mode != "wait_timestamps":
+    if found_url and session.mode not in ("wait_timestamps", "wait_feedback"):
         await run_ingest_from_url(message, session, found_url)
         return
 
-    if session.mode != "wait_timestamps":
-        await message.answer(
-            "Обери дію кнопками нижче, надішли посилання на відео-добірку мемів або скинь основне відео:",
-            reply_markup=build_menu(session),
-        )
-        return
+    if session.mode == "wait_timestamps":
+        if session.processing:
+            await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
+            return
+        if not session.main_video or not session.main_video.exists():
+            session.mode = "idle"
+            await message.answer(
+                "⚠️ Основне відео не знайдено. Завантаж його ще раз.",
+                reply_markup=build_menu(session),
+            )
+            return
+        valid_memes = [m for m in session.memes if m.exists()]
+        if not valid_memes:
+            session.mode = "idle"
+            await message.answer("⚠️ Немає жодного мем-кліпу.", reply_markup=build_menu(session))
+            return
 
-    if session.processing:
-        await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
-        return
+        dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
+        ts_list = parse_timestamps(text, max_duration=dur)
+        if not ts_list:
+            await message.answer(
+                f"⚠️ Не розпізнав жодного коректного таймкоду в межах відео (0.2 – {dur - 0.3:.1f} сек).\n"
+                "Приклад: <code>0:04, 0:12</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
-    if not session.main_video or not session.main_video.exists():
         session.mode = "idle"
-        await message.answer(
-            "⚠️ Основне відео не знайдено. Завантаж його ще раз.",
-            reply_markup=build_menu(session),
-        )
+        inserts = [
+            (ts, valid_memes[i % len(valid_memes)], DEFAULT_MEME_CLIP_SECONDS)
+            for i, ts in enumerate(ts_list)
+        ]
+        await run_manual_render(message, session, inserts)
         return
 
-    valid_memes = [m for m in session.memes if m.exists()]
-    if not valid_memes:
+    # Будь-який текст при завантаженому основному відео = правки / побажання для переробки!
+    if session.main_video and session.main_video.exists():
+        if session.processing:
+            await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
+            return
         session.mode = "idle"
-        await message.answer("⚠️ Немає жодного мем-кліпу.", reply_markup=build_menu(session))
+        await run_ai_auto_flow(message, session, feedback_text=text)
         return
 
-    dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
-    ts_list = parse_timestamps(text, max_duration=dur)
-    if not ts_list:
-        await message.answer(
-            f"⚠️ Не розпізнав жодного коректного таймкоду в межах відео (0.2 – {dur - 0.3:.1f} сек).\n"
-            "Приклад: <code>0:04, 0:12</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    session.mode = "idle"
-    inserts = [
-        (ts, valid_memes[i % len(valid_memes)], DEFAULT_MEME_CLIP_SECONDS)
-        for i, ts in enumerate(ts_list)
-    ]
-    await run_manual_render(message, session, inserts)
-
-
-async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
-    session.processing = True
-    progress = await message.answer(
-        "🧠 1/3: Gemini визначає настрій відео та доречні моменти..."
+    await message.answer(
+        "Спочатку завантаж основне відео, або скористайся кнопками меню:",
+        reply_markup=build_menu(session),
     )
+
+
+async def run_ai_auto_flow(
+    message: Message, session: UserSession, feedback_text: Optional[str] = None
+) -> None:
+    session.processing = True
+    step1_text = (
+        f"✏️ 1/3: Враховую твої правки:\n<i>«{feedback_text}»</i>..."
+        if feedback_text
+        else "🧠 1/3: Gemini аналізує відео та підбирає доречні моменти..."
+    )
+    progress = await message.answer(step1_text, parse_mode=ParseMode.HTML)
     out_file = DATA_DIR / f"ai_result_{message.chat.id}_{os.getpid()}.mp4"
 
     try:
-        dur, _, _, _ = await probe_video_info(FFMPEG_PATH, FFPROBE_PATH, session.main_video)
+        dur, orig_w, orig_h, _ = await probe_video_info(
+            FFMPEG_PATH, FFPROBE_PATH, session.main_video
+        )
         gemini_key = get_clean_gemini_key()
         style = load_learned_style()
         learned_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
-        mood = ""
+        mood = session.last_mood
         plan: List[Dict[str, Any]] = []
+        gemini_err_note = ""
 
         if gemini_key:
             try:
-                mood, plan = await analyze_video_with_gemini(
-                    gemini_key,
-                    session.main_video,
-                    dur,
-                    avoid_queries=session.recent_queries,
-                )
+                if feedback_text and session.last_plan:
+                    mood, plan = await revise_plan_with_gemini(
+                        gemini_key,
+                        session.main_video,
+                        dur,
+                        session.last_plan,
+                        session.last_mood,
+                        feedback_text,
+                    )
+                else:
+                    mood, plan = await analyze_video_with_gemini(
+                        gemini_key,
+                        session.main_video,
+                        dur,
+                        avoid_queries=session.recent_queries,
+                        user_instructions=feedback_text,
+                    )
+                if feedback_text:
+                    session.feedback_history.append(feedback_text)
             except Exception as exc:
+                gemini_err_note = f"⚠️ Gemini помилка: {str(exc)[:140]}\n"
                 logger.warning("Gemini fallback: %s", exc)
+        else:
+            gemini_err_note = "⚠️ GEMINI_API_KEY не заданий (працює резервний підбір).\n"
 
         if not plan:
             fallback_ts = await suggest_fallback_timestamps(
-                FFMPEG_PATH, session.main_video, dur, count=4
+                FFMPEG_PATH, session.main_video, dur, count=5
             )
-            learned_pool = [
-                q for q in (style.get("successful_queries") or [])
-                if q.lower() not in {x.lower() for x in session.recent_queries[-10:]}
-            ]
             fresh_pool = [
-                q for q in (learned_pool + FALLBACK_MEME_POOL)
+                q for q in FALLBACK_MEME_POOL
                 if q.lower() not in {x.lower() for x in session.recent_queries[-10:]}
             ] or list(FALLBACK_MEME_POOL)
             chosen_queries = random.sample(
@@ -2071,13 +2270,13 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
                 for i, ts in enumerate(fallback_ts)
             ]
 
-        mood_header = f"🎭 Настрій відео: <b>{mood}</b>\n" if mood else ""
+        mood_header = f"🎭 Настрій: <b>{mood}</b>\n" if mood else ""
         plan_lines = "\n".join(
-            f"• <b>{p['timestamp']:.1f}с</b> ({p['duration']:.1f}с) — <i>{p['query']}</i>"
-            for p in plan
+            f"{i + 1}. <b>{format_mmss(p['timestamp'])}</b> ({p['duration']:.1f}с) — <i>{p['query']}</i>"
+            for i, p in enumerate(plan)
         )
         await progress.edit_text(
-            f"{mood_header}🔎 2/3: Шукаю кліпи на YouTube / Coub:\n{plan_lines}",
+            f"{gemini_err_note}{mood_header}🔎 2/3: Шукаю меми зі звуком на YouTube:\n{plan_lines}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -2086,42 +2285,51 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
             cookies_file = prepare_yt_cookies_file(dl_dir)
             inserts: List[Tuple[float, Path, float]] = []
             used_queries: List[str] = []
+            final_plan: List[Dict[str, Any]] = []
+            yt_last_err = ""
             local_memes = [m for m in session.memes if m.exists()]
 
             for idx, item in enumerate(plan):
-                meme_file, source_name = await fetch_meme_any_source(
+                meme_file, source_name, err_txt = await fetch_meme_youtube_first(
                     item["query"],
                     dl_dir,
                     idx,
                     FFMPEG_PATH,
+                    FFPROBE_PATH,
                     cookies_file,
                     local_memes,
                 )
+                if err_txt and source_name != "YouTube":
+                    yt_last_err = err_txt
                 if meme_file and meme_file.exists():
                     inserts.append((item["timestamp"], meme_file, item["duration"]))
                     used_queries.append(
-                        f"{item['timestamp']:.1f}с — {item['query']} [{source_name}]"
+                        f"{len(inserts)}. {format_mmss(item['timestamp'])} — {item['query']} [{source_name}]"
                     )
+                    final_plan.append({**item, "source": source_name})
                     session.recent_queries.append(item["query"])
                     record_successful_meme(
                         item["query"], source_name, float(item["duration"])
                     )
 
             session.recent_queries = session.recent_queries[-30:]
+            session.last_plan = final_plan or plan
+            session.last_mood = mood
 
             if not inserts:
+                diag = f"\nПричина YouTube: <code>{yt_last_err[:200]}</code>" if yt_last_err else ""
                 await progress.edit_text(
-                    "⚠️ Не вдалося завантажити жодного мему. "
-                    "Перевір <code>YT_COOKIES_B64</code> у Railway або додай кілька своїх мемів.",
+                    "⚠️ Не вдалося завантажити жодного мему зі звуком."
+                    f"{diag}\nПеревір <code>YT_COOKIES_B64</code> у Railway або додай свої меми.",
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_menu(session),
                 )
                 return
 
             await progress.edit_text(
-                "🎬 3/3: Монтую нарізку (правильні пропорції + розмитий фон)..."
+                f"🎬 3/3: Монтую {len(inserts)} вставок ({orig_w}x{orig_h}, без розтягування + розмитий фон)..."
             )
-            await render_meme_video(
+            out_w, out_h, out_dur = await render_meme_video(
                 FFMPEG_PATH,
                 FFPROBE_PATH,
                 session.main_video,
@@ -2133,19 +2341,31 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         if size_mb > max_up_mb:
             await progress.edit_text(
-                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (поточний ліміт відправки — {max_up_mb} МБ)."
+                f"⚠️ Готове відео вийшло {size_mb:.1f} МБ (ліміт відправки — {max_up_mb} МБ)."
             )
             return
 
         await progress.edit_text("📤 Надсилаю готове відео...")
-        caption_text = "🔥 Контекстний AI-монтаж готовий!\nВставки:\n" + "\n".join(
-            f"• {q}" for q in used_queries
+        header = "✅ Перероблено за правками!" if feedback_text else "🔥 AI-монтаж готовий!"
+        yt_warn = (
+            f"\n⚠️ YouTube частково обмежив запит ({yt_last_err[:80]})"
+            if yt_last_err and all("[YouTube]" not in q for q in used_queries)
+            else ""
+        )
+        caption_text = (
+            f"{header}\nВставки:\n"
+            + "\n".join(used_queries)
+            + yt_warn
+            + "\n\n✏️ Напиши будь-які правки у відповідь — і я перероблю відео!"
         )
         await send_video_smart(
             message,
             out_file,
             caption=caption_text,
             reply_markup=build_menu(session),
+            width=out_w,
+            height=out_h,
+            duration=out_dur,
         )
         await progress.delete()
     except Exception as exc:
@@ -2165,12 +2385,12 @@ async def run_manual_render(
     inserts: List[Tuple[float, Path, float]],
 ) -> None:
     session.processing = True
-    ts_pretty = ", ".join(f"{ts:.1f}с" for ts, _, _ in inserts)
+    ts_pretty = ", ".join(format_mmss(ts) for ts, _, _ in inserts)
     progress = await message.answer(f"🎬 Вставляю твої меми на таймкодах: {ts_pretty}...")
     out_file = DATA_DIR / f"manual_result_{message.chat.id}_{os.getpid()}.mp4"
 
     try:
-        await render_meme_video(
+        out_w, out_h, out_dur = await render_meme_video(
             FFMPEG_PATH,
             FFPROBE_PATH,
             session.main_video,
@@ -2191,6 +2411,9 @@ async def run_manual_render(
             out_file,
             caption=f"✅ Готово! Вставки мемів: {ts_pretty}",
             reply_markup=build_menu(session),
+            width=out_w,
+            height=out_h,
+            duration=out_dur,
         )
         await progress.delete()
     except Exception as exc:
@@ -2205,7 +2428,7 @@ async def run_manual_render(
 
 
 # ==============================================================================
-# 10. ЗАПУСК БОТА
+# 9. ЗАПУСК БОТА
 # ==============================================================================
 
 
@@ -2232,23 +2455,15 @@ async def init_telethon(token: str) -> None:
 async def main() -> None:
     global FFMPEG_PATH, FFPROBE_PATH, TG_CLIENT
     FFMPEG_PATH, FFPROBE_PATH = find_ffmpeg_binaries()
-    logger.info("Використовується FFmpeg: %s", FFMPEG_PATH)
-
-    style = load_learned_style()
-    logger.info(
-        "База самонавчання: вивчено відео=%s, avg_dur=%.2fs, успішних запитів=%s",
-        style.get("learned_videos", 0),
-        float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS),
-        len(style.get("successful_queries") or []),
-    )
+    logger.info("Використовується FFmpeg: %s (ffprobe: %s)", FFMPEG_PATH, FFPROBE_PATH)
 
     if get_clean_gemini_key():
-        logger.info("GEMINI_API_KEY знайдено — контекстний AI-монтаж активний.")
+        logger.info("GEMINI_API_KEY знайдено — AI-монтаж і режим правок активні.")
     else:
         logger.warning("GEMINI_API_KEY не задано — працюватиме резервний авто-підбір.")
 
     if os.getenv("YT_COOKIES_B64") or os.getenv("YT_COOKIES"):
-        logger.info("YouTube cookies знайдено — YouTube буде основним джерелом мемів.")
+        logger.info("YouTube cookies знайдено — YouTube буде основним джерелом мемів зі звуком.")
 
     token = get_clean_bot_token()
     await init_telethon(token)
@@ -2261,10 +2476,7 @@ async def main() -> None:
         me = await bot.get_me()
         logger.info("Авторизація успішна! Бот: @%s (id=%s)", me.username, me.id)
     except (TelegramUnauthorizedError, TelegramNotFound) as exc:
-        logger.error(
-            "КРИТИЧНА ПОМИЛКА ТОКЕНА (%s): Telegram відхилив BOT_TOKEN.",
-            type(exc).__name__,
-        )
+        logger.error("КРИТИЧНА ПОМИЛКА ТОКЕНА (%s): Telegram відхилив BOT_TOKEN.", type(exc).__name__)
         await bot.session.close()
         if TG_CLIENT is not None:
             await TG_CLIENT.disconnect()
