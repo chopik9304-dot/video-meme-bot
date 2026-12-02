@@ -55,14 +55,11 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEARNED_STYLE_PATH = DATA_DIR / "learned_style.json"
 TELETHON_SESSION_PATH = DATA_DIR / "telethon_bot"
 
-# Стандартний Bot API: 20 МБ вхід / 50 МБ вихід.
-# Telethon MTProto: до 1000 МБ (1 ГБ) вхід і вихід без окремого сервера.
 STANDARD_DOWNLOAD_MB = 20
 STANDARD_UPLOAD_MB = 50
 MTPROTO_DOWNLOAD_MB = 1000
 MTPROTO_UPLOAD_MB = 1000
 
-# Формат TikTok/Reels перебивок: короткі динамічні вставки по 1.5–2.8 сек
 DEFAULT_MEME_CLIP_SECONDS = 2.2
 MIN_MEME_CLIP_SECONDS = 1.5
 MAX_MEME_CLIP_SECONDS = 2.8
@@ -96,7 +93,6 @@ def clean_secret(value: Optional[str]) -> str:
 
 
 def get_clean_bot_token(default_token: str = DEFAULT_BOT_TOKEN) -> str:
-    """Повертає очищений і перевірений Telegram BOT_TOKEN."""
     cleaned = clean_secret(os.getenv("BOT_TOKEN") or default_token)
     if not cleaned:
         raise ValueError(
@@ -111,12 +107,10 @@ def get_clean_bot_token(default_token: str = DEFAULT_BOT_TOKEN) -> str:
 
 
 def get_clean_gemini_key(default_key: str = DEFAULT_GEMINI_API_KEY) -> str:
-    """Повертає очищений GEMINI_API_KEY (може бути порожнім, якщо не заданий)."""
     return clean_secret(os.getenv("GEMINI_API_KEY") or default_key)
 
 
 def get_telegram_api_credentials() -> Tuple[Optional[int], str]:
-    """Повертає (api_id, api_hash) зі змінних Railway для Telethon MTProto."""
     raw_id = clean_secret(os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID"))
     raw_hash = clean_secret(os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH"))
     if not raw_id or not raw_hash:
@@ -141,7 +135,6 @@ def get_max_upload_mb() -> int:
 
 
 def extract_video_url(text: str) -> Optional[str]:
-    """Витягує перше посилання (URL) з текстового повідомлення."""
     if not text:
         return None
     m = URL_REGEX.search(text.strip())
@@ -152,16 +145,17 @@ def extract_video_url(text: str) -> Optional[str]:
 
 def prepare_yt_cookies_file(target_dir: Path) -> Optional[Path]:
     """
-    Читає YouTube cookies із Railway Variables (YT_COOKIES або YT_COOKIES_B64)
+    Читає YouTube cookies із Railway Variables (YT_COOKIES_B64 або YT_COOKIES)
     та зберігає у тимчасовий файл Netscape cookies.txt для yt-dlp.
     """
-    raw_b64 = os.getenv("YT_COOKIES_B64") or ""
+    raw_b64 = clean_secret(os.getenv("YT_COOKIES_B64"))
     raw_txt = os.getenv("YT_COOKIES") or ""
 
     content = ""
-    if raw_b64.strip():
+    if raw_b64:
         try:
-            content = base64.b64decode(raw_b64.strip()).decode("utf-8", errors="replace")
+            padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+            content = base64.b64decode(padded).decode("utf-8", errors="replace")
         except Exception as exc:
             logger.warning("Не вдалося декодувати YT_COOKIES_B64: %s", exc)
     elif raw_txt.strip():
@@ -170,13 +164,15 @@ def prepare_yt_cookies_file(target_dir: Path) -> Optional[Path]:
     if not content or len(content) < 20:
         return None
 
+    if not content.lstrip().startswith("# Netscape HTTP Cookie File"):
+        content = "# Netscape HTTP Cookie File\n" + content.lstrip()
+
     cookie_path = target_dir / "yt_cookies.txt"
     cookie_path.write_text(content + "\n", encoding="utf-8")
     return cookie_path
 
 
 def find_ffmpeg_binaries() -> Tuple[str, Optional[str]]:
-    """Знаходить шляхи до ffmpeg та ffprobe (системні або з imageio_ffmpeg)."""
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
 
@@ -302,7 +298,7 @@ def integrate_video_learning(
 
 @dataclass
 class UserSession:
-    mode: str = "idle"  # idle | wait_main | wait_meme | wait_timestamps | wait_learn_video
+    mode: str = "idle"
     main_video: Optional[Path] = None
     memes: List[Path] = field(default_factory=list)
     recent_queries: List[str] = field(default_factory=list)
@@ -341,11 +337,6 @@ def user_memes_dir(user_id: int) -> Path:
 async def fetch_telegram_file(
     bot: Bot, message: Message, file_id: str, file_size: int, destination: Path
 ) -> None:
-    """
-    Завантажує файл із Telegram:
-    - до 19 МБ: швидко через стандартний Bot API;
-    - понад 19 МБ (до 1000 МБ): напряму через Telethon MTProto без окремого сервера.
-    """
     if file_size > 19 * 1024 * 1024:
         if TG_CLIENT is None:
             raise RuntimeError(
@@ -370,11 +361,6 @@ async def send_video_smart(
     caption: str,
     reply_markup: InlineKeyboardMarkup,
 ) -> None:
-    """
-    Надсилає готове відео:
-    - до 48 МБ: через aiogram із кнопками;
-    - понад 48 МБ (до 1000 МБ): через Telethon MTProto + меню окремим повідомленням.
-    """
     size_mb = video_path.stat().st_size / (1024 * 1024)
     if size_mb > 48 and TG_CLIENT is not None:
         await TG_CLIENT.send_file(
@@ -398,14 +384,27 @@ async def send_video_smart(
 # ==============================================================================
 
 
-def _download_reference_video_sync(
-    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
-) -> Optional[Path]:
+def _yt_base_opts(cookies_file: Optional[Path] = None) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 25,
+        "socket_timeout": 20,
+    }
+    if cookies_file and cookies_file.exists():
+        # З cookies використовуємо web/mweb клієнти, бо android-клієнт ігнорує cookies
+        opts["cookiefile"] = str(cookies_file)
+        opts["extractor_args"] = {"youtube": {"player_client": ["web", "mweb"]}}
+    else:
+        opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
+    return opts
+
+
+def _download_reference_video_sync(
+    url: str, out_dir: Path, ffmpeg_path: str, cookies_file: Optional[Path] = None
+) -> Optional[Path]:
+    opts: Dict[str, Any] = {
+        **_yt_base_opts(cookies_file),
         "retries": 2,
         "ffmpeg_location": ffmpeg_path,
         "format": (
@@ -416,10 +415,7 @@ def _download_reference_video_sync(
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / "ref_pack.%(ext)s"),
         "max_filesize": 250 * 1024 * 1024,
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
     }
-    if cookies_file and cookies_file.exists():
-        opts["cookiefile"] = str(cookies_file)
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -750,10 +746,6 @@ def parse_learned_patterns_json(raw_text: str) -> Dict[str, Any]:
 async def _prepare_gemini_analysis_clip(
     ffmpeg_path: str, video_path: Path, tmp_dir: Path
 ) -> Path:
-    """
-    Якщо основне відео велике (наприклад, 100–1000 МБ), створює легку копію 480p
-    для швидкого та стабільного завантаження в Gemini API без перевантаження RAM.
-    """
     size_mb = video_path.stat().st_size / (1024 * 1024)
     if size_mb <= 35:
         return video_path
@@ -915,7 +907,7 @@ async def analyze_video_with_gemini(
     learned_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
     learned_gap = float(style.get("avg_gap_seconds") or 8.0)
     target_count = max(
-        2, min(MAX_AUTO_INSERTS, int(duration // max(5.5, learned_gap)) + 1)
+        3, min(MAX_AUTO_INSERTS, int(duration // max(6.0, learned_gap)) + 1)
     )
 
     avoid_block = ""
@@ -940,17 +932,17 @@ async def analyze_video_with_gemini(
         f"Ти — професійний TikTok/Reels відеомонтажер із бездоганним смаком і почуттям контексту. "
         f"Тривалість відео: {duration:.1f} секунд. "
         f"КРОК 1 (АНАЛІЗ НАСТРОЮ ТА АТМОСФЕРИ): спочатку визнач жанр і настрій ролика "
-        f"(сімейне свято / день народження / діти / подарунки / гумор / фейл / тренування / авто / побутовий влог).\n"
+        f"(сімейне свято / день народження / їжа та готування / діти / подарунки / гумор / фейл / тренування / авто / побутовий влог).\n"
         f"КРОК 2 (ТОЧКОВІ РЕАКЦІЇ): уважно ПОДИВИСЬ на кожну дію, міміку, емоції людей у кадрі та ПОСЛУХАЙ звук/слова. "
         f"Запропонуй {target_count} найбільш влучних моментів "
         f"(між 1.2с та {max(1.8, duration - 1.2):.1f}с), куди органічно вставити коротку мем-реакцію на 1.5–2.8 секунди.\n\n"
         "СУВОРІ ПРАВИЛА ПІДБОРУ:\n"
-        "1. ВІДПОВІДНІСТЬ НАСТРОЮ: якщо в кадрі діти, сім'я, квіти, кульки, привітання або теплий момент — "
-        "підбирай ВИКЛЮЧНО добрі, милі, святкові, зворушливі або легкі кумедні реакції (милі котики/собачки, захват, вау-реакція, оплески, радість). "
-        "СУВОРО ЗАБОРОНЕНО для сімейних/дитячих відео пропонувати треш, агресію, чорний гумор, 'потрачено', крики чи похмурі сцени!\n"
-        "2. КОНКРЕТНІСТЬ ПОШУКУ: запит у полі query має точно описувати візуальну реакцію (2–4 слова + 'мем' або 'реакция'), "
-        "щоб у пошуку випадав саме чистий реакційний кліп, а не випадковий наріз.\n"
-        "3. МЕНШЕ СМІТТЯ — КРАЩЕ ВЛУЧАННЯ: краще 3–5 ідеально доречних вставок у ключові емоційні піки, ніж багато випадкових.\n"
+        "1. ВІДПОВІДНІСТЬ НАСТРОЮ: якщо в кадрі діти, сім'я, квіти, кульки, привітання, їжа або теплий момент — "
+        "підбирай ВИКЛЮЧНО добрі, милі, апетитні, святкові або легкі кумедні реакції. "
+        "СУВОРО ЗАБОРОНЕНО для сімейних/дитячих відео пропонувати треш, агресію, чорний гумор чи крики!\n"
+        "2. КОНКРЕТНІСТЬ ПОШУКУ: запит у полі query має бути простим і популярним на YouTube (2–4 слова + 'мем'), "
+        "наприклад: 'кот в шоке мем', 'вкуснотища мем', 'аплодисменты мем', 'вау реакция мем'.\n"
+        "3. МЕНШЕ СМІТТЯ — КРАЩЕ ВЛУЧАННЯ: став вставки у ключові емоційні піки рівномірно по всьому відео.\n"
         f"{learned_block}{avoid_block}\n"
         "Поверни ТІЛЬКИ валідний JSON у форматі:\n"
         f'{{"mood": "коротко настрій відео", "inserts": [{{"timestamp": 3.2, "duration": {min(2.6, learned_dur):.1f}, "query": "точний запит реакції", "reason": "чому це пасує до моменту"}}]}}\n'
@@ -1057,16 +1049,7 @@ def _download_youtube_meme_sync(
     ffmpeg_path: str,
     cookies_file: Optional[Path] = None,
 ) -> Optional[Path]:
-    base_opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 15,
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
-    }
-    if cookies_file and cookies_file.exists():
-        base_opts["cookiefile"] = str(cookies_file)
-
+    base_opts = _yt_base_opts(cookies_file)
     search_opts = {**base_opts, "extract_flat": "in_playlist"}
     search_queries = build_youtube_search_queries(query)
     chosen_url: Optional[str] = None
@@ -1078,7 +1061,7 @@ def _download_youtube_meme_sync(
                 entries = (info or {}).get("entries") or []
                 picked = pick_best_youtube_entry(entries, max_sec=12)
                 if not picked:
-                    picked = pick_best_youtube_entry(entries, max_sec=22)
+                    picked = pick_best_youtube_entry(entries, max_sec=25)
                 if picked:
                     vid_id = picked.get("id")
                     chosen_url = (
@@ -1162,7 +1145,11 @@ def extract_coub_media_urls(coub_item: Dict[str, Any]) -> Tuple[Optional[str], O
 def score_coub_candidate(
     coub_item: Dict[str, Any], query_tokens: List[str]
 ) -> Tuple[int, Optional[str], Optional[str]]:
-    """Оцінює релевантність Coub-ролика до запиту та відсіює невідповідні/випадкові кліпи."""
+    """
+    Оцінює релевантність Coub-ролика: відсіює NSFW/жесть,
+    дає пріоритет точним збігам, але дозволяє м'який фолбек,
+    щоб не зривати монтаж до 1 мему.
+    """
     if coub_item.get("age_restricted") or coub_item.get("age_restricted_by_admin"):
         return -1, None, None
 
@@ -1183,10 +1170,7 @@ def score_coub_candidate(
     if any(bw in haystack for bw in banned_words):
         return -1, None, None
 
-    token_hits = sum(1 for tok in query_tokens if tok in haystack)
-    if query_tokens and token_hits == 0:
-        return -1, None, None
-
+    token_hits = sum(1 for tok in query_tokens if tok[:4] in haystack)
     dur = float(coub_item.get("duration") or 5.0)
     dur_bonus = 2 if 1.2 <= dur <= 8.0 else 0
     return token_hits * 10 + dur_bonus, v_url, a_url
@@ -1196,9 +1180,12 @@ async def download_coub_meme(
     query: str, out_dir: Path, idx: int, ffmpeg_path: str
 ) -> Optional[Path]:
     clean_q = re.sub(r"\b(мем|для монтажа|реакция)\b", "", query, flags=re.IGNORECASE).strip()
+    words = [w for w in clean_q.split() if len(w) >= 3]
     search_variants = [query.strip()]
     if clean_q and clean_q.lower() != query.strip().lower():
         search_variants.append(clean_q)
+    if len(words) > 2:
+        search_variants.append(" ".join(words[:2]))
 
     query_tokens = [
         tok.lower()
@@ -1230,7 +1217,7 @@ async def download_coub_meme(
                             scored.append((sc, v_url, a_url))
                     if scored:
                         scored.sort(key=lambda x: x[0], reverse=True)
-                        top = scored[:2]
+                        top = scored[:3]
                         chosen = random.choice(top)
                         picked_urls = (chosen[1], chosen[2])
                         break
@@ -1294,7 +1281,6 @@ async def fetch_meme_any_source(
     cookies_file: Optional[Path],
     local_memes: List[Path],
 ) -> Tuple[Optional[Path], str]:
-    # Якщо користувач завантажив власні меми / добірку — пріоритетно беремо з них
     if local_memes:
         return local_memes[idx % len(local_memes)], "Своя бібліотека"
 
@@ -1316,11 +1302,23 @@ async def fetch_meme_any_source(
         if yt_file and yt_file.exists():
             return yt_file, "YouTube"
 
+    # Резервна спроба з коротким популярним запитом, щоб не залишатися без мемів
+    fallback_q = random.choice(FALLBACK_MEME_POOL)
+    if cookies_file:
+        yt_fb = await download_youtube_meme(
+            fallback_q, out_dir, idx, ffmpeg_path, cookies_file=cookies_file
+        )
+        if yt_fb and yt_fb.exists():
+            return yt_fb, "YouTube"
+    coub_fb = await download_coub_meme(fallback_q, out_dir, idx, ffmpeg_path)
+    if coub_fb and coub_fb.exists():
+        return coub_fb, "Coub"
+
     return None, "none"
 
 
 # ==============================================================================
-# 8. РОБОТА З FFmpeg (РОЗМИТИЙ ФОН ДЛЯ МЕМІВ БЕЗ ОБРІЗАННЯ КРАЇВ + СКЛЕЮВАННЯ)
+# 8. РОБОТА З FFmpeg (ПРАВИЛЬНА ОРІЄНТАЦІЯ + SETSAR=1 + РОЗМИТИЙ ФОН)
 # ==============================================================================
 
 
@@ -1341,13 +1339,17 @@ async def run_subprocess(*cmd: str) -> Tuple[int, str, str]:
 async def probe_video_info(
     ffmpeg_path: str, ffprobe_path: Optional[str], video_path: Path
 ) -> Tuple[float, int, int, bool]:
+    """
+    Визначає тривалість, реальні ширину/висоту (з урахуванням повороту iPhone 90°/-90°)
+    та наявність аудіодоріжки.
+    """
     if ffprobe_path:
         code, out, _ = await run_subprocess(
             ffprobe_path,
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type,width,height",
+            "format=duration:stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation",
             "-of",
             "json",
             str(video_path),
@@ -1357,12 +1359,27 @@ async def probe_video_info(
                 data = json.loads(out)
                 duration = float(data.get("format", {}).get("duration", 0.0))
                 width, height, has_audio = 720, 1280, False
+                rotation = 0
                 for st in data.get("streams", []):
                     if st.get("codec_type") == "video":
                         width = int(st.get("width") or width)
                         height = int(st.get("height") or height)
+                        tags = st.get("tags") or {}
+                        if tags.get("rotate"):
+                            try:
+                                rotation = int(float(tags["rotate"]))
+                            except ValueError:
+                                pass
+                        for sd in st.get("side_data_list") or []:
+                            if "rotation" in sd:
+                                try:
+                                    rotation = int(float(sd["rotation"]))
+                                except ValueError:
+                                    pass
                     elif st.get("codec_type") == "audio":
                         has_audio = True
+                if abs(rotation) in (90, 270):
+                    width, height = height, width
                 if duration > 0:
                     return duration, width, height, has_audio
             except Exception:
@@ -1381,6 +1398,10 @@ async def probe_video_info(
         if res_match
         else (720, 1280)
     )
+    rot_match = re.search(r"(?:rotate\s*:\s*|rotation of\s*)(-?\d+)", err)
+    if rot_match and abs(int(rot_match.group(1))) in (90, 270):
+        width, height = height, width
+
     has_audio = bool(re.search(r"Stream #\d+:\d+.*Audio:", err))
     return duration, width, height, has_audio
 
@@ -1414,13 +1435,13 @@ async def normalize_segment(
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
 
     if blur_bg:
-        # Стиль TikTok/Reels: мем повністю поміщається в кадр без обрізання, а поля заповнені розмитим фоном
+        # setsar=1 гарантує відсутність розтягування картинки при склеюванні
         filter_complex = (
             "[0:v]split=2[bg][fg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},boxblur=15:2[bg_blur];"
-            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg_fit];"
-            "[bg_blur][fg_fit]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[vout]"
+            f"crop={width}:{height},setsar=1,boxblur=15:2[bg_blur];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fg_fit];"
+            "[bg_blur][fg_fit]overlay=(W-w)/2:(H-h)/2,fps=30,setsar=1,format=yuv420p[vout]"
         )
         cmd += ["-filter_complex", filter_complex, "-map", "[vout]"]
         if has_audio:
@@ -1428,11 +1449,10 @@ async def normalize_segment(
         else:
             cmd += ["-map", "1:a:0", "-shortest"]
     else:
-        # Основне відео зберігає повний кадр без зайвого розмиття й обрізання
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-            "fps=30,format=yuv420p"
+            "setsar=1,fps=30,format=yuv420p"
         )
         cmd += ["-vf", vf]
         if not has_audio:
@@ -1667,6 +1687,7 @@ def status_text(session: UserSession) -> str:
     )
     memes_count = len([m for m in session.memes if m.exists()])
     ai_ok = "✅ підключено" if get_clean_gemini_key() else "⚠️ додай GEMINI_API_KEY"
+    yt_ok = "✅ cookies активні" if (os.getenv("YT_COOKIES_B64") or os.getenv("YT_COOKIES")) else "⬜ без cookies"
     style = load_learned_style()
     learned_cnt = int(style.get("learned_videos", 0))
     avg_dur = float(style.get("avg_clip_duration") or DEFAULT_MEME_CLIP_SECONDS)
@@ -1677,14 +1698,13 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot (Контекстний AI + Blur-фон)</b> готовий!\n\n"
+        "🎬 <b>Video Meme Bot v6 (YouTube + Blur-фон + setsar=1)</b> готовий!\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
+        f"• YouTube джерело: <b>{yt_ok}</b>\n"
         f"• Вивчено прикладів/добірок: <b>{learned_cnt}</b> (вставки ~<b>{avg_dur:.1f}с</b>)\n"
-        f"• Мемів у своїй бібліотеці: <b>{memes_count}</b>\n\n"
-        "<b>Як працювати:</b>\n"
-        f"• Завантажуй відеофайли розміром до <b>{max_dl} МБ</b>. Меми тепер повністю поміщаються в кадр із розмитим фоном."
+        f"• Мемів у своїй бібліотеці: <b>{memes_count}</b>"
     )
 
 
@@ -1715,8 +1735,7 @@ async def cb_wait_learn_video(callback: CallbackQuery) -> None:
     session = get_session(callback.from_user.id)
     session.mode = "wait_learn_video"
     await callback.message.answer(
-        f"🧠 Надішли <b>посилання на відео-добірку мемів</b> або сам <b>відеофайл</b> (до {get_max_download_mb()} МБ). "
-        "Бот підтягне фрагменти мемів у бібліотеку та збереже стиль у базу самонавчання.",
+        f"🧠 Надішли <b>посилання на відео-добірку мемів</b> або сам <b>відеофайл</b> (до {get_max_download_mb()} МБ).",
         parse_mode=ParseMode.HTML,
     )
     await callback.answer()
@@ -1844,8 +1863,8 @@ async def run_ingest_from_url(
             )
             if not downloaded or not downloaded.exists():
                 await wait_msg.edit_text(
-                    "⚠️ Не вдалося завантажити відео за посиланням (можливо, потрібні <code>YT_COOKIES</code> у Railway "
-                    "або доступ до ресурсу обмежено з сервера).",
+                    "⚠️ Не вдалося завантажити відео за посиланням (перевір <code>YT_COOKIES_B64</code> у Railway "
+                    "або спробуй інше посилання).",
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_menu(session),
                 )
@@ -1871,9 +1890,7 @@ async def run_ingest_from_url(
             f"✅ Готово! Підтягнуто мемів у бібліотеку: <b>+{len(added)}</b> "
             f"(всього мемів: <b>{len(session.memes)}</b>)\n"
             f"• Вивчено добірок/відео: <b>{updated['learned_videos']}</b>\n"
-            f"• Рекомендована довжина вставки: <b>{updated['avg_clip_duration']:.1f}с</b>\n\n"
-            "Тепер можеш завантажити основне відео і натиснути "
-            "<b>«🔥 TikTok AI-монтаж (під настрій)»</b> або «⏱ Монтаж по таймкодах».",
+            f"• Рекомендована довжина вставки: <b>{updated['avg_clip_duration']:.1f}с</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_menu(session),
         )
@@ -2060,7 +2077,7 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
             for p in plan
         )
         await progress.edit_text(
-            f"{mood_header}🔎 2/3: Підбираю чисті кліпи без сміття:\n{plan_lines}",
+            f"{mood_header}🔎 2/3: Шукаю кліпи на YouTube / Coub:\n{plan_lines}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -2094,15 +2111,15 @@ async def run_ai_auto_flow(message: Message, session: UserSession) -> None:
 
             if not inserts:
                 await progress.edit_text(
-                    "⚠️ Не вдалося знайти релевантні кліпи без сміття, "
-                    "а своїх мемів у бібліотеці немає.\n"
-                    "Завантаж кілька своїх мемів кнопкою «🎭 Додати свій мем» або скинь посилання на добірку.",
+                    "⚠️ Не вдалося завантажити жодного мему. "
+                    "Перевір <code>YT_COOKIES_B64</code> у Railway або додай кілька своїх мемів.",
+                    parse_mode=ParseMode.HTML,
                     reply_markup=build_menu(session),
                 )
                 return
 
             await progress.edit_text(
-                "🎬 3/3: Монтую нарізку (повний кадр + розмитий фон для мемів)..."
+                "🎬 3/3: Монтую нарізку (правильні пропорції + розмитий фон)..."
             )
             await render_meme_video(
                 FFMPEG_PATH,
@@ -2196,7 +2213,7 @@ async def init_telethon(token: str) -> None:
     global TG_CLIENT
     api_id, api_hash = get_telegram_api_credentials()
     if TelegramClient is None:
-        logger.warning("Бібліотека telethon не встановлена (ліміт 20 МБ). Додай telethon у requirements.txt.")
+        logger.warning("Бібліотека telethon не встановлена (ліміт 20 МБ).")
         return
     if not api_id or not api_hash:
         logger.warning("TELEGRAM_API_ID або TELEGRAM_API_HASH не задані (ліміт 20 МБ).")
@@ -2226,9 +2243,12 @@ async def main() -> None:
     )
 
     if get_clean_gemini_key():
-        logger.info("GEMINI_API_KEY знайдено — контекстний AI-монтаж і самонавчання активні.")
+        logger.info("GEMINI_API_KEY знайдено — контекстний AI-монтаж активний.")
     else:
         logger.warning("GEMINI_API_KEY не задано — працюватиме резервний авто-підбір.")
+
+    if os.getenv("YT_COOKIES_B64") or os.getenv("YT_COOKIES"):
+        logger.info("YouTube cookies знайдено — YouTube буде основним джерелом мемів.")
 
     token = get_clean_bot_token()
     await init_telethon(token)
@@ -2242,8 +2262,7 @@ async def main() -> None:
         logger.info("Авторизація успішна! Бот: @%s (id=%s)", me.username, me.id)
     except (TelegramUnauthorizedError, TelegramNotFound) as exc:
         logger.error(
-            "КРИТИЧНА ПОМИЛКА ТОКЕНА (%s): Telegram відхилив BOT_TOKEN. "
-            "Перевір змінну BOT_TOKEN у Railway -> Variables.",
+            "КРИТИЧНА ПОМИЛКА ТОКЕНА (%s): Telegram відхилив BOT_TOKEN.",
             type(exc).__name__,
         )
         await bot.session.close()
