@@ -67,7 +67,13 @@ MIN_MEME_CLIP_SECONDS = 1.4
 MAX_MEME_CLIP_SECONDS = 3.5
 MAX_AUTO_INSERTS = 10
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+GEMINI_MODELS = (
+    "gemini-3-flash-preview",
+    "gemini-3.0-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+)
+DISCOVERED_GEMINI_MODELS: List[str] = []
 
 # Популярні, реально існуючі на YouTube мем-вставки зі звуком (резерв)
 FALLBACK_MEME_POOL = [
@@ -717,6 +723,51 @@ async def _delete_gemini_file(
         pass
 
 
+async def _discover_gemini_models(
+    http: aiohttp.ClientSession, api_key: str
+) -> List[str]:
+    """Автоматично отримує список доступних моделей Gemini для цього API-ключа."""
+    global DISCOVERED_GEMINI_MODELS
+    if DISCOVERED_GEMINI_MODELS:
+        return DISCOVERED_GEMINI_MODELS
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    found: List[Tuple[Tuple[int, float, int, int], str]] = []
+    skip_words = ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "image")
+
+    try:
+        async with http.get(url) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                for m in data.get("models") or []:
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    raw_name = str(m.get("name") or "")
+                    short_name = raw_name.removeprefix("models/")
+                    low = short_name.lower()
+                    if "gemini" not in low or any(sw in low for sw in skip_words):
+                        continue
+                    ver_match = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+                    ver = float(ver_match.group(1)) if ver_match else 0.0
+                    is_flash = 1 if "flash" in low else 0
+                    not_lite = 1 if "lite" not in low else 0
+                    not_exp = 1 if ("exp" not in low and "thinking" not in low) else 0
+                    found.append(((is_flash, ver, not_lite, not_exp), short_name))
+    except Exception as exc:
+        logger.warning("Не вдалося отримати список моделей Gemini: %s", exc)
+
+    found.sort(key=lambda x: x[0], reverse=True)
+    ordered = [name for _, name in found]
+    for fallback in GEMINI_MODELS:
+        if fallback not in ordered:
+            ordered.append(fallback)
+
+    DISCOVERED_GEMINI_MODELS = ordered[:6]
+    logger.info("Доступні моделі Gemini: %s", DISCOVERED_GEMINI_MODELS)
+    return DISCOVERED_GEMINI_MODELS
+
+
 async def _call_gemini_json(
     http: aiohttp.ClientSession,
     api_key: str,
@@ -730,8 +781,9 @@ async def _call_gemini_json(
             "responseMimeType": "application/json",
         },
     }
+    models_to_try = await _discover_gemini_models(http, api_key)
     errors: List[str] = []
-    for model in GEMINI_MODELS:
+    for model in models_to_try:
         gen_url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent?key={api_key}"
@@ -1838,7 +1890,7 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot v8 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
+        "🎬 <b>Video Meme Bot v9 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
