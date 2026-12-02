@@ -67,7 +67,7 @@ MIN_MEME_CLIP_SECONDS = 1.4
 MAX_MEME_CLIP_SECONDS = 3.5
 MAX_AUTO_INSERTS = 10
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
 
 # Популярні, реально існуючі на YouTube мем-вставки зі звуком (резерв)
 FALLBACK_MEME_POOL = [
@@ -730,7 +730,7 @@ async def _call_gemini_json(
             "responseMimeType": "application/json",
         },
     }
-    last_err = "Невідома помилка Gemini"
+    errors: List[str] = []
     for model in GEMINI_MODELS:
         gen_url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -745,9 +745,11 @@ async def _call_gemini_json(
                     text = "".join(p.get("text", "") for p in out_parts)
                     if text.strip():
                         return text
+                errors.append(f"{model}: порожня відповідь")
             else:
-                last_err = f"{model}: HTTP {g_resp.status} {(await g_resp.text())[:200]}"
-    raise RuntimeError(last_err)
+                err_body = (await g_resp.text())[:140]
+                errors.append(f"{model}: HTTP {g_resp.status} {err_body}")
+    raise RuntimeError(" | ".join(errors) or "Невідома помилка Gemini")
 
 
 async def analyze_video_with_gemini(
@@ -857,7 +859,6 @@ async def revise_plan_with_gemini(
     )
 
     timeout = aiohttp.ClientTimeout(total=180)
-    # Якщо відео є і користувач просить знайти нові моменти у відео — передаємо відео
     need_video = (not current_plan) or any(
         kw in feedback_text.lower()
         for kw in ("перероби все", "інші моменти", "додай ще", "більше мем", "подивись", "де ")
@@ -999,7 +1000,6 @@ def pick_youtube_candidates(
                 continue
             score = abs(dur - 4.0)
         else:
-            # Якщо extract_flat не повернув тривалість — даємо нижчий пріоритет, але не відкидаємо
             score = 15.0
 
         if "мем" in title or "монтаж" in title or "реакц" in title or "meme" in title:
@@ -1052,7 +1052,6 @@ def _download_youtube_meme_sync(
     candidate_urls: List[str] = []
     last_err = ""
 
-    # Крок 1: пошук кандидатів
     for sq in search_queries:
         for prof in profiles[:2]:
             search_opts: Dict[str, Any] = {
@@ -1082,7 +1081,6 @@ def _download_youtube_meme_sync(
     if not candidate_urls:
         return None, last_err or "YouTube не повернув коротких результатів"
 
-    # Крок 2: скачування першого робочого кліпу зі звуком
     for c_idx, video_url in enumerate(candidate_urls[:3]):
         out_stem = f"yt_meme_{idx:02d}_{c_idx}"
         out_template = str(out_dir / f"{out_stem}.%(ext)s")
@@ -1095,7 +1093,6 @@ def _download_youtube_meme_sync(
                 "socket_timeout": 20,
                 "retries": 1,
                 "ffmpeg_location": ffmpeg_path,
-                # Обов'язково беремо потік зі звуком (або відео+аудіо зі злиттям)
                 "format": (
                     "best[ext=mp4][height<=720][acodec!=none][vcodec!=none]/"
                     "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
@@ -1139,7 +1136,6 @@ async def download_youtube_meme_with_audio(
     if not path or not path.exists():
         return None, err
 
-    # Перевіряємо, що у скачаному мемі реально є звук
     dur, _, _, has_audio = await probe_video_info(ffmpeg_path, ffprobe_path, path)
     if not has_audio or dur < 0.8:
         logger.warning("Пропускаємо YouTube-кліп без звуку або занадто короткий: %s", path.name)
@@ -1322,7 +1318,6 @@ async def fetch_meme_youtube_first(
     if yt_file and yt_file.exists():
         return yt_file, "YouTube", ""
 
-    # Друга спроба на YouTube із популярним коротким запитом
     fb_query = random.choice(FALLBACK_MEME_POOL)
     yt_fb, yt_err2 = await download_youtube_meme_with_audio(
         fb_query, out_dir, idx + 50, ffmpeg_path, ffprobe_path, cookies_file=cookies_file
@@ -1330,7 +1325,6 @@ async def fetch_meme_youtube_first(
     if yt_fb and yt_fb.exists():
         return yt_fb, "YouTube", ""
 
-    # Останній резерв — Coub, але ТІЛЬКИ зі звуком
     coub_file = await download_coub_meme_with_audio(
         query, out_dir, idx, ffmpeg_path, ffprobe_path
     )
@@ -1456,9 +1450,8 @@ async def probe_video_info(
 
 def clamp_dimensions(width: int, height: int, max_side: int = 720) -> Tuple[int, int]:
     """Зберігає точні пропорції відео, обмежуючи меншу або більшу сторону для швидкого рендеру."""
-    max_long = 1280 if height > width else 1280
+    max_long = 1280
     scale = min(1.0, max_long / max(width, height, 1))
-    # Для економії RAM на Railway тримаємо коротку сторону <= 720
     short_side = min(width, height) * scale
     if short_side > max_side:
         scale *= max_side / short_side
@@ -1611,7 +1604,6 @@ async def render_meme_video(
                 ffmpeg_path, ffprobe_path, meme_src
             )
             clip_dur = min(meme_dur, max_clip_sec)
-            # Якщо мем довший за 6с — пропускаємо 0.3с можливого чорного інтро
             meme_start = 0.3 if meme_dur > clip_dur + 1.0 else 0.0
             meme_seg = tmp_dir / f"seg_{seg_idx:03d}.mp4"
             await normalize_segment(
@@ -1846,7 +1838,7 @@ def status_text(session: UserSession) -> str:
         else f"⬜ Стандартний (до {max_dl} МБ)"
     )
     return (
-        "🎬 <b>Video Meme Bot v7 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
+        "🎬 <b>Video Meme Bot v8 (YouTube зі звуком + Правки + Точні пропорції)</b>\n\n"
         f"• Режим файлів: <b>{api_mode}</b>\n"
         f"• Основне відео: <b>{main_ok}</b>\n"
         f"• Gemini AI: <b>{ai_ok}</b>\n"
@@ -2184,7 +2176,6 @@ async def handle_text(message: Message) -> None:
         await run_manual_render(message, session, inserts)
         return
 
-    # Будь-який текст при завантаженому основному відео = правки / побажання для переробки!
     if session.main_video and session.main_video.exists():
         if session.processing:
             await message.answer("⏳ Зачекай, поточний монтаж ще триває.")
@@ -2244,7 +2235,7 @@ async def run_ai_auto_flow(
                 if feedback_text:
                     session.feedback_history.append(feedback_text)
             except Exception as exc:
-                gemini_err_note = f"⚠️ Gemini помилка: {str(exc)[:140]}\n"
+                gemini_err_note = f"⚠️ Gemini помилка: {str(exc)[:220]}\n"
                 logger.warning("Gemini fallback: %s", exc)
         else:
             gemini_err_note = "⚠️ GEMINI_API_KEY не заданий (працює резервний підбір).\n"
